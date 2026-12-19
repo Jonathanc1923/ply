@@ -18,9 +18,16 @@ Corre por defecto en modo **paper trading** (`DRY_RUN=true`) sin dinero real.
 - **Start Command:** `python -u bot.py`
 - **Health Check Path (si usas Web Service):** `/health`
 
-### Endpoints disponibles (solo cuando `PORT` está definido, ej. Render Web Service)
-- `GET /health` o `GET /`: estado del bot en JSON (modo, PnL diario/total, operaciones del día, precio BTC y ventana actual). No expone claves ni direcciones.
-- `GET /report`: devuelve el reporte de `trades.csv` (si configuras `REPORT_TOKEN`, requiere `?token=<TOKEN>` o header `Authorization: Bearer <TOKEN>`).
+### Panel web y endpoints disponibles (cuando `PORT` está definido, ej. Render Web Service)
+- `GET /`: **interfaz gráfica en vivo** (`dashboard.html`) con actualización automática cada 3 segundos:
+  - Indicador global **GANANDO / PERDIENDO / NEUTRO**, reloj con zona horaria (`TZ_NAME`) y uptime.
+  - KPIs de PnL total, PnL del día, ROI, aciertos, operaciones del día y racha.
+  - Panel de la ventana activa de 5 min (precio BTC Chainlink/Binance, strike, cuenta regresiva, probabilidad del modelo, asks y mejor edge).
+  - Posiciones abiertas con estado en vivo (**EN GANANCIA / EN PÉRDIDA**).
+  - Gráfica de evolución del PnL acumulado, calibración del modelo y tablas de operaciones (`trades.csv`) y ventanas evaluadas (`windows.csv`).
+- `GET /api/status`: datos completos en JSON consumidos por el panel (protegido por `REPORT_TOKEN` si está configurado).
+- `GET /health`: health check liviano en JSON para Render.
+- `GET /report`: reporte en texto plano de `trades.csv` (protegido por `REPORT_TOKEN` si está configurado).
 
 ### Pasar a operación 24/7 y modo real
 1. **Plan Free vs. 24/7**: en el plan *Free* de Web Service, Render duerme el servicio tras 15 minutos sin tráfico HTTP y borra `trades.csv` / `state.json` en cada redeploy. Para correr 24/7 sin cortes ni pérdida de historial:

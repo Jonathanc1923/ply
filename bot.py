@@ -40,6 +40,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -402,6 +403,28 @@ def append_csv(path, fields, row):
         w.writerow({k: row.get(k, "") for k in fields})
 
 
+def read_csv_rows(path: str) -> list[dict]:
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+    except Exception:
+        return []
+
+
+def _fmt_local_iso(iso_str: str | None, tz: ZoneInfo) -> str:
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return iso_str
+
+
 def rewrite_trade(path, slug, updates):
     if not os.path.exists(path):
         return
@@ -426,6 +449,8 @@ class Bot:
         self.market: Market | None = None
         self.traded_window = None
         self.win_stats = {}
+        self.live_quote = {}
+        self.started_at = time.time()
 
     async def run(self):
         mode = "PAPER (sin dinero real)" if CFG.dry_run else "REAL"
@@ -444,79 +469,262 @@ class Bot:
                 tasks.append(self.http_server(CFG.port))
             await asyncio.gather(*tasks)
 
+    def _status_payload(self) -> dict:
+        now = time.time()
+        tz = ZoneInfo(CFG.tz)
+        local_dt = datetime.fromtimestamp(now, tz=tz)
+        btc = self.feed.price()
+        sigma = self.feed.sigma_per_second()
+        can_trade, block_reason = self.risk.can_trade()
+
+        ws_ts = int(now // WINDOW * WINDOW)
+        remaining = max(0.0, ws_ts + WINDOW - now)
+        st = self.win_stats.get(ws_ts, {})
+        strike = self.market.strike if (self.market and self.market.window_start == ws_ts) else None
+        p_up_live = None
+        if btc and strike and sigma and remaining > 0:
+            p_up_live = round(prob_up(btc, strike, sigma, remaining, CFG.shrink), 4)
+
+        market_info = None
+        if self.market and self.market.window_start == ws_ts:
+            market_info = {
+                "slug": self.market.slug,
+                "window_start": ws_ts,
+                "window_end": ws_ts + WINDOW,
+                "window_start_local": datetime.fromtimestamp(ws_ts, tz=tz).strftime("%H:%M:%S"),
+                "window_end_local": datetime.fromtimestamp(ws_ts + WINDOW, tz=tz).strftime("%H:%M:%S"),
+                "remaining_s": int(remaining),
+                "strike": strike,
+                "traded": bool(st.get("traded", False)),
+                "best_edge": round(st["best_edge"], 4) if st.get("best_edge", -1.0) > -0.99 else None,
+                "last_skip_reason": st.get("reason", ""),
+                "p_up": p_up_live,
+                "p_down": round(1.0 - p_up_live, 4) if p_up_live is not None else None,
+                "up_ask": self.live_quote.get("up_ask"),
+                "down_ask": self.live_quote.get("down_ask"),
+            }
+
+        all_trades = read_csv_rows(CFG.trades_csv)
+        closed = [r for r in all_trades if r.get("result")]
+        n = len(closed)
+        wins = sum(r["result"] == "WIN" for r in closed)
+        losses = n - wins
+        pnl_csv = sum(float(r["pnl"]) for r in closed) if n else 0.0
+        staked_total = sum(float(r["stake"]) for r in closed) if n else 0.0
+        avg_p = (sum(float(r["p_model"]) for r in closed) / n) if n else None
+        avg_cost = (sum(float(r["cost"]) for r in closed) / n) if n else None
+        win_rate = (wins / n) if n else None
+        roi = (pnl_csv / staked_total) if staked_total > 0 else None
+
+        equity_curve = []
+        cum = 0.0
+        for r in closed:
+            pnl_val = float(r["pnl"])
+            cum += pnl_val
+            equity_curve.append({
+                "t": _fmt_local_iso(r.get("closed_at") or r.get("opened_at"), tz),
+                "slug": r.get("slug", ""),
+                "pnl": round(pnl_val, 4),
+                "cum_pnl": round(cum, 4),
+                "result": r.get("result", ""),
+            })
+
+        buckets = {}
+        for r in closed:
+            k = min(int(float(r["p_model"]) * 10), 9)
+            buckets.setdefault(k, []).append(r["result"] == "WIN")
+        calibration = [
+            {
+                "bucket": f"{k * 10}-{k * 10 + 10}%",
+                "count": len(v),
+                "wins": sum(v),
+                "win_rate": round(sum(v) / len(v), 4),
+                "expected": round((k * 10 + 5) / 100.0, 2),
+            }
+            for k, v in sorted(buckets.items())
+        ]
+
+        open_positions = []
+        for pos in self.risk.s["open"]:
+            rem_pos = int(pos["end"] - now)
+            in_the_money = None
+            if btc is not None and pos.get("strike") is not None:
+                in_the_money = (btc > pos["strike"]) if pos["side"] == "Up" else (btc <= pos["strike"])
+            open_positions.append({
+                **pos,
+                "end_local": datetime.fromtimestamp(pos["end"], tz=tz).strftime("%H:%M:%S"),
+                "remaining_s": rem_pos,
+                "in_the_money": in_the_money,
+            })
+
+        recent_trades = []
+        for r in reversed(all_trades[-100:]):
+            recent_trades.append({
+                **r,
+                "opened_local": _fmt_local_iso(r.get("opened_at"), tz),
+                "closed_local": _fmt_local_iso(r.get("closed_at"), tz),
+            })
+
+        all_windows = read_csv_rows(CFG.windows_csv)
+        recent_windows = []
+        for w in reversed(all_windows[-30:]):
+            ws_val = int(float(w["window_start"])) if w.get("window_start") else 0
+            recent_windows.append({
+                **w,
+                "time_local": datetime.fromtimestamp(ws_val, tz=tz).strftime("%Y-%m-%d %H:%M:%S") if ws_val else "",
+            })
+
+        pnl_total = self.risk.s["pnl_total"]
+        pnl_day = self.risk.s["pnl_day"]
+        vol_pts = sum(1 for t, _ in self.feed.samples if t >= now - CFG.vol_lookback_s)
+
+        return {
+            "status": "ok",
+            "mode": "paper" if CFG.dry_run else "real",
+            "stopped": CFG.stop or os.path.exists("STOP"),
+            "can_trade": can_trade,
+            "block_reason": block_reason,
+            "tz": CFG.tz,
+            "server_time_iso": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="seconds"),
+            "local_time": local_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "uptime_s": int(now - self.started_at),
+            "pause_remaining_s": max(0, int(self.risk.s["pause_until"] - now)),
+            "feed": {
+                "btc_price": btc,
+                "chainlink": self.feed.fresh("chainlink"),
+                "binance": self.feed.fresh("binance"),
+                "divergence_ok": self.feed.divergence_ok(),
+                "sigma_s": round(sigma, 6) if sigma is not None else None,
+                "vol_samples": vol_pts,
+                "vol_required": 120,
+            },
+            "market": market_info,
+            "summary": {
+                "day": self.risk.s["day"],
+                "pnl_day": round(pnl_day, 4),
+                "pnl_total": round(pnl_total, 4),
+                "verdict": "GANANDO" if pnl_total > 0.0001 else ("PERDIENDO" if pnl_total < -0.0001 else "NEUTRO"),
+                "day_verdict": "GANANDO" if pnl_day > 0.0001 else ("PERDIENDO" if pnl_day < -0.0001 else "NEUTRO"),
+                "trades_day": self.risk.s["trades_day"],
+                "max_trades_day": CFG.max_trades_day,
+                "max_daily_loss": CFG.max_daily_loss,
+                "loss_streak": self.risk.s["loss_streak"],
+                "loss_streak_pause": CFG.loss_streak_pause,
+                "open_count": len(self.risk.s["open"]),
+                "max_open": CFG.max_open,
+                "stake_usd": CFG.stake_usd,
+                "min_edge": CFG.min_edge,
+                "closed_count": n,
+                "wins": wins,
+                "losses": losses,
+                "win_rate": round(win_rate, 4) if win_rate is not None else None,
+                "staked_total": round(staked_total, 2),
+                "roi": round(roi, 4) if roi is not None else None,
+                "avg_p_model": round(avg_p, 4) if avg_p is not None else None,
+                "avg_cost": round(avg_cost, 4) if avg_cost is not None else None,
+            },
+            "open_positions": open_positions,
+            "equity_curve": equity_curve,
+            "calibration": calibration,
+            "trades": recent_trades,
+            "windows": recent_windows,
+        }
+
     async def http_server(self, port: int):
-        """Servidor HTTP liviano para health checks y reporte (usado en Render Web Service)."""
+        """Servidor HTTP liviano para dashboard, health checks y reporte (usado en Render Web Service)."""
+        dashboard_path = Path(__file__).resolve().parent / "dashboard.html"
+
+        def _is_authorized(parsed, headers) -> bool:
+            if not CFG.report_token:
+                return True
+            q_token = (parse_qs(parsed.query).get("token") or [""])[0]
+            auth_hdr = headers.get("authorization", "")
+            bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            return (q_token == CFG.report_token) or (bearer == CFG.report_token)
+
         async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
             try:
-                raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
-            except Exception:
-                writer.close()
-                return
-            lines = raw.decode("utf-8", errors="ignore").split("\r\n")
-            req_line = lines[0] if lines else ""
-            parts = req_line.split(" ")
-            method = parts[0].upper() if len(parts) >= 1 else "GET"
-            target = parts[1] if len(parts) >= 2 else "/"
-            parsed = urlsplit(target)
-            path = parsed.path
-            headers = {}
-            for line in lines[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
+                try:
+                    raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+                except Exception:
+                    return
+                lines = raw.decode("utf-8", errors="ignore").split("\r\n")
+                req_line = lines[0] if lines else ""
+                parts = req_line.split(" ")
+                method = parts[0].upper() if len(parts) >= 1 else "GET"
+                target = parts[1] if len(parts) >= 2 else "/"
+                parsed = urlsplit(target)
+                path = parsed.path
+                headers = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
 
-            status = "200 OK"
-            ctype = "application/json; charset=utf-8"
-            body = ""
+                status = "200 OK"
+                ctype = "application/json; charset=utf-8"
+                body = ""
 
-            if path in ("/", "/health"):
-                payload = {
-                    "status": "ok",
-                    "mode": "paper" if CFG.dry_run else "real",
-                    "stopped": CFG.stop or os.path.exists("STOP"),
-                    "day": self.risk.s["day"],
-                    "trades_day": self.risk.s["trades_day"],
-                    "open_positions": len(self.risk.s["open"]),
-                    "pnl_day": round(self.risk.s["pnl_day"], 4),
-                    "pnl_total": round(self.risk.s["pnl_total"], 4),
-                    "btc_price": self.feed.price(),
-                    "current_market": self.market.slug if self.market else None,
-                }
-                body = json.dumps(payload, indent=2)
-            elif path == "/report":
-                authorized = True
-                if CFG.report_token:
-                    q_token = (parse_qs(parsed.query).get("token") or [""])[0]
-                    auth_hdr = headers.get("authorization", "")
-                    bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-                    authorized = (q_token == CFG.report_token) or (bearer == CFG.report_token)
-                if not authorized:
-                    status = "401 Unauthorized"
-                    ctype = "text/plain; charset=utf-8"
-                    body = "Unauthorized\n"
+                if path == "/":
+                    if dashboard_path.exists():
+                        ctype = "text/html; charset=utf-8"
+                        body = dashboard_path.read_text(encoding="utf-8")
+                    else:
+                        body = json.dumps({"status": "ok", "mode": "paper" if CFG.dry_run else "real"})
+                elif path == "/health":
+                    payload = {
+                        "status": "ok",
+                        "mode": "paper" if CFG.dry_run else "real",
+                        "stopped": CFG.stop or os.path.exists("STOP"),
+                        "day": self.risk.s["day"],
+                        "trades_day": self.risk.s["trades_day"],
+                        "open_positions": len(self.risk.s["open"]),
+                        "pnl_day": round(self.risk.s["pnl_day"], 4),
+                        "pnl_total": round(self.risk.s["pnl_total"], 4),
+                        "btc_price": self.feed.price(),
+                        "current_market": self.market.slug if self.market else None,
+                    }
+                    body = json.dumps(payload, indent=2)
+                elif path == "/api/status":
+                    if not _is_authorized(parsed, headers):
+                        status = "401 Unauthorized"
+                        body = json.dumps({"error": "Unauthorized"})
+                    else:
+                        body = json.dumps(self._status_payload())
+                elif path == "/report":
+                    if not _is_authorized(parsed, headers):
+                        status = "401 Unauthorized"
+                        ctype = "text/plain; charset=utf-8"
+                        body = "Unauthorized\n"
+                    else:
+                        ctype = "text/plain; charset=utf-8"
+                        body = build_report() + "\n"
                 else:
+                    status = "404 Not Found"
                     ctype = "text/plain; charset=utf-8"
-                    body = build_report() + "\n"
-            else:
-                status = "404 Not Found"
-                ctype = "text/plain; charset=utf-8"
-                body = "Not Found\n"
+                    body = "Not Found\n"
 
-            data = body.encode("utf-8")
-            resp = (
-                f"HTTP/1.1 {status}\r\n"
-                f"Content-Type: {ctype}\r\n"
-                f"Content-Length: {len(data)}\r\n"
-                f"Connection: close\r\n\r\n"
-            ).encode("utf-8")
-            writer.write(resp)
-            if method != "HEAD":
-                writer.write(data)
-            await writer.drain()
-            writer.close()
+                data = body.encode("utf-8")
+                resp = (
+                    f"HTTP/1.1 {status}\r\n"
+                    f"Content-Type: {ctype}\r\n"
+                    f"Cache-Control: no-store\r\n"
+                    f"Content-Length: {len(data)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("utf-8")
+                writer.write(resp)
+                if method != "HEAD":
+                    writer.write(data)
+                await writer.drain()
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
 
         server = await asyncio.start_server(handle, host="0.0.0.0", port=port)
-        log.info(f"Servidor HTTP activo en 0.0.0.0:{port} (/health, /report)")
+        log.info(f"Servidor HTTP activo en 0.0.0.0:{port} (/, /health, /api/status, /report)")
         async with server:
             await server.serve_forever()
 
@@ -545,6 +753,7 @@ class Bot:
         if self.market is None or self.market.window_start != ws_ts:
             self._close_window_log()
             self.market = await fetch_market(http, ws_ts)
+            self.live_quote = {}
             self.win_stats[ws_ts] = {"traded": False, "best_edge": -1.0, "reason": "sin evaluar"}
             if self.market:
                 log.info(f"Ventana {self.market.slug} cargada")
@@ -584,6 +793,10 @@ class Bot:
 
         books = await asyncio.gather(fetch_book(http, self.market.tokens["Up"]),
                                      fetch_book(http, self.market.tokens["Down"]))
+        self.live_quote = {
+            "up_ask": books[0]["ask"] if books[0] else None,
+            "down_ask": books[1]["ask"] if books[1] else None,
+        }
         best = None
         for side, book, p in (("Up", books[0], p_up), ("Down", books[1], 1 - p_up)):
             if not book:
