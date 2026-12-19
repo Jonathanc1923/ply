@@ -38,7 +38,7 @@ services:
       - key: PAUSE_MINUTES
         value: "60"
       - key: FEE_RATE
-        value: "0.07"
+        value: "0.05"
       - key: MIN_EDGE
         value: "0.05"
       - key: SHRINK
@@ -49,6 +49,8 @@ services:
         value: "0.00004"
       - key: VOL_MAX
         value: "0.00040"
+      - key: ORACLE_BASIS_SIGMA
+        value: "0.00025"
       - key: ENTRY_MIN_REMAINING
         value: "45"
       - key: ENTRY_MAX_REMAINING
@@ -62,7 +64,7 @@ services:
       - key: MIN_DEPTH_USD
         value: "5"
       - key: MAX_FEED_AGE_S
-        value: "3"
+        value: "5"
       - key: MAX_FEED_DIVERGENCE
         value: "0.0015"
       - key: TZ_NAME

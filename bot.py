@@ -87,12 +87,13 @@ class Config:
     pause_minutes: int = _i("PAUSE_MINUTES", 60)
 
     # Modelo
-    fee_rate: float = _f("FEE_RATE", 0.07)                  # fee = acciones*rate*p*(1-p). Verifica el valor actual
+    fee_rate: float = _f("FEE_RATE", 0.05)                  # fee = acciones*rate*p*(1-p). Oficial BTC 5m/15m = 0.05
     min_edge: float = _f("MIN_EDGE", 0.05)                  # ventaja mínima neta de comisión (en $ por acción)
     shrink: float = _f("SHRINK", 0.80)                      # 1.0 = confiar 100% en el modelo
     vol_lookback_s: int = _i("VOL_LOOKBACK_S", 900)
     vol_floor: float = _f("VOL_FLOOR", 0.00004)             # sigma mínima por segundo (≈0.2%/5min)
     vol_max: float = _f("VOL_MAX", 0.00040)                 # sigma máxima: por encima = noticias/caos → no operar
+    oracle_basis_sigma: float = _f("ORACLE_BASIS_SIGMA", 0.00025)  # margen de incertidumbre feed USD vs Chainlink TWAP
 
     # Cuándo entrar
     entry_min_remaining: int = _i("ENTRY_MIN_REMAINING", 45)    # no entrar en los últimos 45 s (juego de latencia)
@@ -101,8 +102,8 @@ class Config:
     max_price: float = _f("MAX_PRICE", 0.80)                # ni > 0.80
     max_spread: float = _f("MAX_SPREAD", 0.03)
     min_depth_usd: float = _f("MIN_DEPTH_USD", 5.0)         # liquidez en el ask (hasta +1 centavo)
-    max_feed_age_s: float = _f("MAX_FEED_AGE_S", 3.0)
-    max_feed_divergence: float = _f("MAX_FEED_DIVERGENCE", 0.0015)  # Chainlink vs Binance
+    max_feed_age_s: float = _f("MAX_FEED_AGE_S", 5.0)
+    max_feed_divergence: float = _f("MAX_FEED_DIVERGENCE", 0.0015)  # Coinbase vs Kraken (BTC/USD)
 
     trades_csv: str = _data_path("TRADES_CSV", "trades.csv")
     windows_csv: str = _data_path("WINDOWS_CSV", "windows.csv")
@@ -116,10 +117,11 @@ class Config:
 
 CFG = Config()
 WINDOW = 300
+TWAP_WINDOW = 60.0
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB = "https://clob.polymarket.com"
-RTDS_WS = "wss://ws-live-data.polymarket.com"
-BINANCE_WS = "wss://stream.binance.com:9443/ws/btcusdt@trade"
+COINBASE_WS = "wss://ws-feed.exchange.coinbase.com"
+KRAKEN_WS = "wss://ws.kraken.com/v2"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
@@ -132,11 +134,30 @@ def norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
-def prob_up(S: float, K: float, sigma_s: float, tau_s: float, shrink: float) -> float:
-    """Probabilidad de que el precio termine > K. sigma_s = volatilidad por segundo (log)."""
+def prob_up(
+    S: float,
+    K: float,
+    sigma_s: float,
+    tau_s: float,
+    shrink: float,
+    twap_so_far: float | None = None,
+    basis_sigma: float = 0.00025,
+) -> float:
+    """Probabilidad de que el TWAP final de 60 s termine >= K. sigma_s = volatilidad por segundo (log)."""
     if tau_s <= 0:
-        return 1.0 if S > K else 0.0
-    z = math.log(S / K) / (sigma_s * math.sqrt(tau_s))
+        ref = twap_so_far if twap_so_far is not None else S
+        return 1.0 if ref >= K else 0.0
+    if tau_s >= TWAP_WINDOW:
+        s_eff = S
+        tau_eff = tau_s - (2.0 * TWAP_WINDOW / 3.0)     # varianza exacta del TWAP de 60 s: tau - 40
+    else:
+        elapsed = TWAP_WINDOW - tau_s
+        s_eff = ((elapsed * twap_so_far + tau_s * S) / TWAP_WINDOW) if twap_so_far is not None else S
+        tau_eff = (tau_s / 3.0) * ((tau_s / TWAP_WINDOW) ** 2)
+    denom = math.hypot(sigma_s * math.sqrt(max(tau_eff, 0.0)), basis_sigma)
+    if denom <= 0:
+        return 1.0 if s_eff >= K else 0.0
+    z = math.log(s_eff / K) / denom
     p = norm_cdf(z)
     return 0.5 + shrink * (p - 0.5)
 
@@ -152,11 +173,11 @@ def cost_per_share(ask: float, rate: float) -> float:
 # ─────────────────────────────── Feeds de precio ───────────────────────────────
 
 class PriceFeed:
-    """Chainlink BTC/USD (fuente de resolución, vía RTDS de Polymarket) + Binance BTCUSDT de respaldo."""
+    """Feeds BTC/USD reales (Coinbase + Kraken, sin sesgo USDT) alineados con Chainlink BTC/USD."""
 
     def __init__(self):
-        self.last = {"chainlink": (None, 0.0), "binance": (None, 0.0)}   # (precio, ts_local)
-        self.samples = deque(maxlen=3600)                                  # (ts_entero, precio) cada 1 s
+        self.last = {"coinbase": (None, 0.0), "kraken": (None, 0.0)}    # (precio, ts_local)
+        self.samples = deque(maxlen=3600)                                # (ts_entero, precio) cada 1 s
 
     def _set(self, src, price):
         self.last[src] = (float(price), time.time())
@@ -166,10 +187,13 @@ class PriceFeed:
         return p if p is not None and time.time() - t <= CFG.max_feed_age_s else None
 
     def price(self):
-        return self.fresh("chainlink") or self.fresh("binance")
+        a, b = self.fresh("coinbase"), self.fresh("kraken")
+        if a and b:
+            return 0.5 * (a + b)
+        return a or b
 
     def divergence_ok(self):
-        a, b = self.fresh("chainlink"), self.fresh("binance")
+        a, b = self.fresh("coinbase"), self.fresh("kraken")
         if a and b:
             return abs(a - b) / a <= CFG.max_feed_divergence
         return True
@@ -182,6 +206,10 @@ class PriceFeed:
             if t < ts - tol:
                 break
         return best[1] if best else None
+
+    def twap_since(self, start_ts: float) -> float | None:
+        pts = [p for t, p in self.samples if t >= start_ts]
+        return (sum(pts) / len(pts)) if pts else None
 
     def sigma_per_second(self):
         pts = [p for t, p in self.samples if t >= time.time() - CFG.vol_lookback_s]
@@ -199,45 +227,42 @@ class PriceFeed:
                 self.samples.append((int(time.time()), p))
             await asyncio.sleep(1.0 - (time.time() % 1.0))
 
-    async def chainlink_ws(self):
-        sub = {"action": "subscribe", "subscriptions": [{
-            "topic": "crypto_prices_chainlink", "type": "*",
-            "filters": json.dumps({"symbol": "btc/usd"})}]}
+    async def coinbase_ws(self):
+        sub = {"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["ticker"]}
         while True:
             try:
-                async with websockets.connect(RTDS_WS, ping_interval=20) as ws:
+                async with websockets.connect(COINBASE_WS, ping_interval=20) as ws:
                     await ws.send(json.dumps(sub))
-                    log.info("Chainlink RTDS conectado")
-
-                    async def keepalive():
-                        while True:
-                            await asyncio.sleep(5)
-                            await ws.send("PING")
-                    ka = asyncio.create_task(keepalive())
-                    try:
-                        async for raw in ws:
-                            try:
-                                msg = json.loads(raw)
-                            except (ValueError, TypeError):
-                                continue
-                            pl = msg.get("payload") or {}
-                            if str(pl.get("symbol", "")).lower() == "btc/usd" and pl.get("value"):
-                                self._set("chainlink", pl["value"])
-                    finally:
-                        ka.cancel()
+                    log.info("Coinbase BTC-USD WS conectado")
+                    async for raw in ws:
+                        try:
+                            msg = json.loads(raw)
+                        except (ValueError, TypeError):
+                            continue
+                        if msg.get("type") == "ticker" and msg.get("price"):
+                            self._set("coinbase", msg["price"])
             except Exception as e:
-                log.warning(f"Chainlink WS caído: {e}; reintento en 3 s")
+                log.warning(f"Coinbase WS caído: {e}; reintento en 3 s")
                 await asyncio.sleep(3)
 
-    async def binance_ws(self):
+    async def kraken_ws(self):
+        sub = {"method": "subscribe", "params": {"channel": "ticker", "symbol": ["BTC/USD"]}}
         while True:
             try:
-                async with websockets.connect(BINANCE_WS, ping_interval=20) as ws:
-                    log.info("Binance WS conectado")
+                async with websockets.connect(KRAKEN_WS, ping_interval=20) as ws:
+                    await ws.send(json.dumps(sub))
+                    log.info("Kraken BTC/USD WS conectado")
                     async for raw in ws:
-                        self._set("binance", json.loads(raw)["p"])
+                        try:
+                            msg = json.loads(raw)
+                        except (ValueError, TypeError):
+                            continue
+                        if msg.get("channel") == "ticker" and msg.get("data"):
+                            last_px = msg["data"][0].get("last")
+                            if last_px:
+                                self._set("kraken", last_px)
             except Exception as e:
-                log.warning(f"Binance WS caído: {e}; reintento en 3 s")
+                log.warning(f"Kraken WS caído: {e}; reintento en 3 s")
                 await asyncio.sleep(3)
 
 
@@ -251,24 +276,51 @@ class Market:
     strike: float | None = None
 
 
-async def fetch_market(http: httpx.AsyncClient, ws_ts: int) -> Market | None:
-    slug = f"btc-updown-5m-{ws_ts}"
-    r = await http.get(f"{GAMMA}/markets", params={"slug": slug})
-    r.raise_for_status()
+async def fetch_event_strike(http: httpx.AsyncClient, slug: str) -> float | None:
+    """Lee el priceToBeat oficial (Chainlink 60s TWAP) desde Gamma /events."""
+    r = await http.get(f"{GAMMA}/events", params={"slug": slug})
+    if r.status_code != 200:
+        return None
     data = r.json()
     if not data:
         return None
-    m = data[0]
+    meta = (data[0] or {}).get("eventMetadata") or {}
+    if isinstance(meta, dict) and meta.get("priceToBeat") is not None:
+        return float(meta["priceToBeat"])
+    return None
+
+
+async def fetch_market(http: httpx.AsyncClient, ws_ts: int) -> Market | None:
+    slug = f"btc-updown-5m-{ws_ts}"
+    strike = None
+    m = None
+
+    # /events incluye eventMetadata.priceToBeat (el strike oficial) y el objeto del mercado
+    r_ev = await http.get(f"{GAMMA}/events", params={"slug": slug})
+    if r_ev.status_code == 200 and r_ev.json():
+        ev = r_ev.json()[0]
+        meta = ev.get("eventMetadata") or {}
+        if isinstance(meta, dict) and meta.get("priceToBeat") is not None:
+            strike = float(meta["priceToBeat"])
+        mkts = ev.get("markets") or []
+        if mkts:
+            m = mkts[0]
+
+    if m is None:
+        r = await http.get(f"{GAMMA}/markets/slug/{slug}")
+        if r.status_code != 200:
+            return None
+        m = r.json()
+        meta = m.get("eventMetadata") or {}
+        if strike is None and isinstance(meta, dict) and meta.get("priceToBeat") is not None:
+            strike = float(meta["priceToBeat"])
+
     outcomes = json.loads(m["outcomes"]) if isinstance(m["outcomes"], str) else m["outcomes"]
     ids = json.loads(m["clobTokenIds"]) if isinstance(m["clobTokenIds"], str) else m["clobTokenIds"]
     tokens = {str(o).strip().capitalize(): t for o, t in zip(outcomes, ids)}
     if "Up" not in tokens or "Down" not in tokens:
         log.warning(f"Outcomes inesperados en {slug}: {outcomes}")
         return None
-    strike = None
-    meta = m.get("eventMetadata") or {}
-    if isinstance(meta, dict) and meta.get("priceToBeat"):
-        strike = float(meta["priceToBeat"])
     return Market(ws_ts, slug, tokens, strike)
 
 
@@ -287,20 +339,25 @@ async def fetch_book(http: httpx.AsyncClient, token_id: str):
 
 
 async def fetch_resolution(http: httpx.AsyncClient, slug: str):
-    """Devuelve 'Up' / 'Down' si Polymarket ya resolvió, si no None."""
-    r = await http.get(f"{GAMMA}/markets", params={"slug": slug})
-    if r.status_code != 200 or not r.json():
-        return None
-    m = r.json()[0]
-    prices = m.get("outcomePrices")
-    outcomes = m.get("outcomes")
-    if not prices or not outcomes:
-        return None
-    prices = json.loads(prices) if isinstance(prices, str) else prices
-    outcomes = json.loads(outcomes) if isinstance(outcomes, str) else outcomes
-    for o, p in zip(outcomes, prices):
-        if float(p) >= 0.99:
-            return str(o).strip().capitalize()
+    """Devuelve 'Up' / 'Down' con la resolución oficial de Polymarket (funciona también en mercados cerrados)."""
+    r = await http.get(f"{GAMMA}/markets/slug/{slug}")
+    if r.status_code == 200:
+        m = r.json()
+        prices = m.get("outcomePrices")
+        outcomes = m.get("outcomes")
+        if prices and outcomes:
+            prices = json.loads(prices) if isinstance(prices, str) else prices
+            outcomes = json.loads(outcomes) if isinstance(outcomes, str) else outcomes
+            for o, p in zip(outcomes, prices):
+                if float(p) >= 0.99:
+                    return str(o).strip().capitalize()
+
+    # Respaldo oficial: eventMetadata.finalPrice vs priceToBeat (regla oficial: Up si final >= priceToBeat)
+    r_ev = await http.get(f"{GAMMA}/events", params={"slug": slug})
+    if r_ev.status_code == 200 and r_ev.json():
+        meta = (r_ev.json()[0] or {}).get("eventMetadata") or {}
+        if isinstance(meta, dict) and meta.get("finalPrice") is not None and meta.get("priceToBeat") is not None:
+            return "Up" if float(meta["finalPrice"]) >= float(meta["priceToBeat"]) else "Down"
     return None
 
 
@@ -451,6 +508,7 @@ class Bot:
         self.win_stats = {}
         self.live_quote = {}
         self.started_at = time.time()
+        self._last_strike_poll = 0.0
 
     async def run(self):
         mode = "PAPER (sin dinero real)" if CFG.dry_run else "REAL"
@@ -459,8 +517,8 @@ class Bot:
             sys.exit("Faltan POLYMARKET_PRIVATE_KEY / POLYMARKET_WALLET_ADDRESS en .env")
         async with httpx.AsyncClient(timeout=5.0) as http:
             tasks = [
-                self.feed.chainlink_ws(),
-                self.feed.binance_ws(),
+                self.feed.coinbase_ws(),
+                self.feed.kraken_ws(),
                 self.feed.sampler(),
                 self.loop(http),
                 self.settler(http),
@@ -483,7 +541,10 @@ class Bot:
         strike = self.market.strike if (self.market and self.market.window_start == ws_ts) else None
         p_up_live = None
         if btc and strike and sigma and remaining > 0:
-            p_up_live = round(prob_up(btc, strike, sigma, remaining, CFG.shrink), 4)
+            twap_cur = self.feed.twap_since(ws_ts + WINDOW - TWAP_WINDOW) if remaining < TWAP_WINDOW else None
+            p_up_live = round(
+                prob_up(btc, strike, sigma, remaining, CFG.shrink, twap_cur, CFG.oracle_basis_sigma), 4
+            )
 
         market_info = None
         if self.market and self.market.window_start == ws_ts:
@@ -549,7 +610,7 @@ class Bot:
             rem_pos = int(pos["end"] - now)
             in_the_money = None
             if btc is not None and pos.get("strike") is not None:
-                in_the_money = (btc > pos["strike"]) if pos["side"] == "Up" else (btc <= pos["strike"])
+                in_the_money = (btc >= pos["strike"]) if pos["side"] == "Up" else (btc < pos["strike"])
             open_positions.append({
                 **pos,
                 "end_local": datetime.fromtimestamp(pos["end"], tz=tz).strftime("%H:%M:%S"),
@@ -591,8 +652,8 @@ class Bot:
             "pause_remaining_s": max(0, int(self.risk.s["pause_until"] - now)),
             "feed": {
                 "btc_price": btc,
-                "chainlink": self.feed.fresh("chainlink"),
-                "binance": self.feed.fresh("binance"),
+                "coinbase": self.feed.fresh("coinbase"),
+                "kraken": self.feed.fresh("kraken"),
                 "divergence_ok": self.feed.divergence_ok(),
                 "sigma_s": round(sigma, 6) if sigma is not None else None,
                 "vol_samples": vol_pts,
@@ -763,11 +824,15 @@ class Bot:
         def skip(reason):
             st["reason"] = reason
 
-        # Precio de referencia (strike): de Polymarket si viene, si no el precio local al abrir la ventana
+        # Precio de referencia oficial (priceToBeat de Polymarket / Chainlink 60s TWAP)
         if self.market.strike is None:
-            self.market.strike = self.feed.price_at(ws_ts)
+            if now - self._last_strike_poll >= 3.0:
+                self._last_strike_poll = now
+                self.market.strike = await fetch_event_strike(http, self.market.slug)
+                if self.market.strike is not None:
+                    log.info(f"Strike oficial {self.market.slug}: {self.market.strike:.2f}")
             if self.market.strike is None:
-                return skip("sin strike (bot inició a mitad de ventana)")
+                return skip("esperando priceToBeat oficial de Polymarket")
 
         if self.traded_window == ws_ts:
             return skip("ya se operó esta ventana")
@@ -782,14 +847,15 @@ class Bot:
         if S is None:
             return skip("feed de precio viejo")
         if not self.feed.divergence_ok():
-            return skip("Chainlink y Binance divergen")
+            return skip("Coinbase y Kraken divergen")
         sigma = self.feed.sigma_per_second()
         if sigma is None:
             return skip("calentando volatilidad")
         if sigma > CFG.vol_max:
             return skip("volatilidad extrema")
 
-        p_up = prob_up(S, self.market.strike, sigma, remaining, CFG.shrink)
+        twap_cur = self.feed.twap_since(ws_ts + WINDOW - TWAP_WINDOW) if remaining < TWAP_WINDOW else None
+        p_up = prob_up(S, self.market.strike, sigma, remaining, CFG.shrink, twap_cur, CFG.oracle_basis_sigma)
 
         books = await asyncio.gather(fetch_book(http, self.market.tokens["Up"]),
                                      fetch_book(http, self.market.tokens["Down"]))
@@ -846,22 +912,17 @@ class Bot:
                  f"edge={best['edge']:.3f} | faltan {int(remaining)} s | {detail}")
 
     async def settler(self, http):
-        """Resuelve posiciones abiertas con el resultado oficial de Polymarket (fallback: precio local)."""
+        """Resuelve posiciones abiertas únicamente con el resultado oficial de Polymarket."""
         while True:
             await asyncio.sleep(15)
             for pos in list(self.risk.s["open"]):
-                if time.time() < pos["end"] + 20:
+                if time.time() < pos["end"] + 15:
                     continue
                 winner = None
                 try:
                     winner = await fetch_resolution(http, pos["slug"])
-                except Exception:
-                    pass
-                if winner is None and time.time() > pos["end"] + 600:
-                    final = self.feed.price_at(pos["end"], tol=3)
-                    if final is not None:
-                        winner = "Up" if final > pos["strike"] else "Down"
-                        log.warning(f"{pos['slug']}: resuelto con precio local (verificar)")
+                except Exception as e:
+                    log.warning(f"fetch_resolution {pos['slug']}: {e}")
                 if winner is None:
                     continue
                 won = winner == pos["side"]

@@ -454,7 +454,7 @@
         <div class="metric-box">
           <div class="label">BTC Spot</div>
           <div id="btcPrice" class="val">--</div>
-          <div id="feedSources" class="sub">Chainlink: -- | Binance: --</div>
+          <div id="feedSources" class="sub">Coinbase: -- | Kraken: --</div>
         </div>
         <div class="metric-box">
           <div class="label">Strike (Apertura)</div>
@@ -836,7 +836,7 @@
 
       // Mercado en vivo
       $("btcPrice").textContent = fmtPrice(f.btc_price);
-      $("feedSources").textContent = `CL: ${fmtPrice(f.chainlink)} | BN: ${fmtPrice(f.binance)}`;
+      $("feedSources").textContent = `CB: ${fmtPrice(f.coinbase)} | KR: ${fmtPrice(f.kraken)}`;
 
       if (m) {
         $("marketSlug").textContent = m.slug;
