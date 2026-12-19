@@ -1,0 +1,69 @@
+services:
+  # Despliegue listo para Render Blueprint.
+  # Región "frankfurt" para evitar el geobloqueo de Polymarket en EE. UU.
+  #
+  # Nota:
+  # - Como Web Service en plan "free", Render puede suspender el servicio tras 15 min
+  #   sin tráfico HTTP y el disco local se reinicia en cada deploy.
+  # - Para operación continua 24/7 (especialmente con dinero real), cambia `type: worker`
+  #   y `plan: starter` (o mantén `web` en plan `starter` y agrega un Persistent Disk
+  #   montado en /var/data con DATA_DIR=/var/data).
+  - type: web
+    name: polymarket-btc5m-bot
+    runtime: python
+    region: frankfurt
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python -u bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: DRY_RUN
+        value: "true"
+      - key: STOP
+        value: "false"
+      - key: STAKE_USD
+        value: "1.0"
+      - key: MAX_DAILY_LOSS
+        value: "10"
+      - key: MAX_TRADES_DAY
+        value: "60"
+      - key: MAX_OPEN
+        value: "2"
+      - key: LOSS_STREAK_PAUSE
+        value: "5"
+      - key: PAUSE_MINUTES
+        value: "60"
+      - key: FEE_RATE
+        value: "0.07"
+      - key: MIN_EDGE
+        value: "0.05"
+      - key: SHRINK
+        value: "0.80"
+      - key: VOL_LOOKBACK_S
+        value: "900"
+      - key: VOL_FLOOR
+        value: "0.00004"
+      - key: VOL_MAX
+        value: "0.00040"
+      - key: ENTRY_MIN_REMAINING
+        value: "45"
+      - key: ENTRY_MAX_REMAINING
+        value: "210"
+      - key: MIN_PRICE
+        value: "0.20"
+      - key: MAX_PRICE
+        value: "0.80"
+      - key: MAX_SPREAD
+        value: "0.03"
+      - key: MIN_DEPTH_USD
+        value: "5"
+      - key: MAX_FEED_AGE_S
+        value: "3"
+      - key: MAX_FEED_DIVERGENCE
+        value: "0.0015"
+      - key: TZ_NAME
+        value: America/Lima
