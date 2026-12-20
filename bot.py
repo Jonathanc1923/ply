@@ -89,7 +89,7 @@ class Config:
     # Modelo
     fee_rate: float = _f("FEE_RATE", 0.05)                  # fee = acciones*rate*p*(1-p). Oficial BTC 5m/15m = 0.05
     min_edge: float = _f("MIN_EDGE", 0.05)                  # ventaja mínima neta de comisión (en $ por acción)
-    shrink: float = _f("SHRINK", 0.80)                      # 1.0 = confiar 100% en el modelo
+    shrink: float = _f("SHRINK", 0.90)                      # 1.0 = confiar 100% en el modelo (solo recorta favoritos)
     vol_lookback_s: int = _i("VOL_LOOKBACK_S", 900)
     vol_floor: float = _f("VOL_FLOOR", 0.00004)             # sigma mínima por segundo (≈0.2%/5min)
     vol_max: float = _f("VOL_MAX", 0.00040)                 # sigma máxima: por encima = noticias/caos → no operar
@@ -98,7 +98,7 @@ class Config:
     # Cuándo entrar
     entry_min_remaining: int = _i("ENTRY_MIN_REMAINING", 45)    # no entrar en los últimos 45 s (juego de latencia)
     entry_max_remaining: int = _i("ENTRY_MAX_REMAINING", 210)   # no entrar en los primeros 90 s (poca info)
-    min_price: float = _f("MIN_PRICE", 0.20)                # no comprar acciones < 0.20
+    min_price: float = _f("MIN_PRICE", 0.50)                # solo lados favoritos (>= 0.50), evita underdogs tóxicos
     max_price: float = _f("MAX_PRICE", 0.80)                # ni > 0.80
     max_spread: float = _f("MAX_SPREAD", 0.03)
     min_depth_usd: float = _f("MIN_DEPTH_USD", 5.0)         # liquidez en el ask (hasta +1 centavo)
@@ -864,22 +864,26 @@ class Bot:
             "down_ask": books[1]["ask"] if books[1] else None,
         }
         best = None
+        any_book = False
         for side, book, p in (("Up", books[0], p_up), ("Down", books[1], 1 - p_up)):
             if not book:
+                continue
+            any_book = True
+            if not (CFG.min_price <= book["ask"] <= CFG.max_price):
                 continue
             cost = cost_per_share(book["ask"], CFG.fee_rate)
             edge = p - cost
             st["best_edge"] = max(st["best_edge"], edge)
             if best is None or edge > best["edge"]:
                 best = {"side": side, "book": book, "p": p, "cost": cost, "edge": edge}
-        if best is None:
+        if not any_book:
             return skip("libro vacío")
+        if best is None:
+            return skip("precio fuera de rango")
 
         b = best["book"]
         if best["edge"] < CFG.min_edge:
             return skip(f"ventaja insuficiente ({best['edge']:.3f})")
-        if not (CFG.min_price <= b["ask"] <= CFG.max_price):
-            return skip("precio fuera de rango")
         if b["spread"] > CFG.max_spread:
             return skip("spread ancho")
         if b["depth_usd"] < CFG.min_depth_usd:
@@ -889,6 +893,10 @@ class Bot:
         fresh = await fetch_book(http, self.market.tokens[best["side"]])
         if not fresh or fresh["ask"] > b["ask"] + 0.01:
             return skip("el ask se movió")
+        fresh_cost = cost_per_share(fresh["ask"], CFG.fee_rate)
+        fresh_edge = best["p"] - fresh_cost
+        if fresh_edge < CFG.min_edge or not (CFG.min_price <= fresh["ask"] <= CFG.max_price):
+            return skip("ventaja desapareció al confirmar")
 
         ok, fill_px, shares, detail = await self.exe.buy(self.market.tokens[best["side"]],
                                                          CFG.stake_usd, fresh["ask"])
@@ -905,11 +913,11 @@ class Bot:
             "opened_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "slug": self.market.slug, "side": best["side"], "strike": self.market.strike,
             "spot": S, "remaining_s": int(remaining), "sigma_s": f"{sigma:.6f}",
-            "p_model": round(best["p"], 4), "ask": fresh["ask"], "cost": round(best["cost"], 4),
-            "edge": round(best["edge"], 4), "stake": CFG.stake_usd, "shares": round(shares, 4),
+            "p_model": round(best["p"], 4), "ask": fresh["ask"], "cost": round(fresh_cost, 4),
+            "edge": round(fresh_edge, 4), "stake": CFG.stake_usd, "shares": round(shares, 4),
             "mode": "paper" if CFG.dry_run else "real", "detail": detail})
         log.info(f"ENTRADA {best['side']} @ {fresh['ask']:.2f} | p={best['p']:.3f} "
-                 f"edge={best['edge']:.3f} | faltan {int(remaining)} s | {detail}")
+                 f"edge={fresh_edge:.3f} | faltan {int(remaining)} s | {detail}")
 
     async def settler(self, http):
         """Resuelve posiciones abiertas únicamente con el resultado oficial de Polymarket."""

@@ -42,7 +42,7 @@ services:
       - key: MIN_EDGE
         value: "0.05"
       - key: SHRINK
-        value: "0.80"
+        value: "0.90"
       - key: VOL_LOOKBACK_S
         value: "900"
       - key: VOL_FLOOR
@@ -56,7 +56,7 @@ services:
       - key: ENTRY_MAX_REMAINING
         value: "210"
       - key: MIN_PRICE
-        value: "0.20"
+        value: "0.50"
       - key: MAX_PRICE
         value: "0.80"
       - key: MAX_SPREAD
