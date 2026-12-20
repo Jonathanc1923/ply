@@ -396,7 +396,7 @@
       <div class="controls">
         <span id="clock" class="clock">--:--:--</span>
         <span id="uptime" class="muted">Uptime: --</span>
-        <button id="toggleAuto" class="btn active" type="button">Auto 3s: ON</button>
+        <button id="toggleAuto" class="btn active" type="button">Auto 2s: ON</button>
         <button id="refreshBtn" class="btn" type="button">Actualizar</button>
         <a id="reportLink" class="btn" href="/report" target="_blank" rel="noopener">Texto /report</a>
       </div>
@@ -411,13 +411,14 @@
     <section class="grid-kpi">
       <div class="card">
         <div class="card-title">
-          <span>PnL Total</span>
+          <span>PnL Total (En Vivo)</span>
           <span id="roiBadge" class="badge neutral">ROI --</span>
         </div>
         <div id="pnlTotal" class="kpi-value">$0.00</div>
         <div class="kpi-sub">
+          <span id="pnlClosedSub">Cerrado: $0.00</span>
+          <span id="pnlOpenSub">Abiertas: $0.00</span>
           <span id="stakedTotal">Apostado: $0.00</span>
-          <span id="closedSummary">0 cerradas</span>
         </div>
       </div>
 
@@ -428,6 +429,7 @@
         </div>
         <div id="pnlDay" class="kpi-value">$0.00</div>
         <div class="kpi-sub">
+          <span id="closedSummary">0 cerradas</span>
           <span id="dailyLossLimit">Límite diario: -$10.00</span>
         </div>
       </div>
@@ -485,6 +487,7 @@
               <th>Estado En Vivo</th>
               <th class="num">Stake</th>
               <th class="num">Acciones</th>
+              <th class="num">PnL Proy.</th>
               <th>Cierre</th>
               <th class="num">Restante</th>
             </tr>
@@ -926,20 +929,25 @@
       }
 
       // KPIs
+      const pnlLiveTot = s.pnl_live_total ?? s.pnl_total;
       const pnlTotalEl = $("pnlTotal");
-      pnlTotalEl.textContent = fmtUsd(s.pnl_total, true);
-      pnlTotalEl.className = "kpi-value " + (s.pnl_total > 0 ? "pos" : (s.pnl_total < 0 ? "neg" : ""));
+      pnlTotalEl.textContent = fmtUsd(pnlLiveTot, true);
+      pnlTotalEl.className = "kpi-value " + (pnlLiveTot > 0 ? "pos" : (pnlLiveTot < 0 ? "neg" : ""));
 
       const roiBadge = $("roiBadge");
       roiBadge.textContent = s.roi !== null ? `ROI ${s.roi >= 0 ? "+" : ""}${(s.roi * 100).toFixed(1)}%` : "ROI --";
       roiBadge.className = "badge " + (s.roi === null ? "neutral" : (s.roi >= 0 ? "green" : "red"));
 
+      $("pnlClosedSub").textContent = `Cerrado: ${fmtUsd(s.pnl_total, true)}`;
+      const openProj = s.open_projected_pnl || 0;
+      $("pnlOpenSub").innerHTML = `Abiertas: <span class="${openProj > 0 ? "pos" : (openProj < 0 ? "neg" : "")} mono">${fmtUsd(openProj, true)}</span>`;
       $("stakedTotal").textContent = `Apostado: ${fmtUsd(s.staked_total)}`;
       $("closedSummary").textContent = `${s.closed_count} cerradas`;
 
+      const pnlLiveDay = s.pnl_live_day ?? s.pnl_day;
       const pnlDayEl = $("pnlDay");
-      pnlDayEl.textContent = fmtUsd(s.pnl_day, true);
-      pnlDayEl.className = "kpi-value " + (s.pnl_day > 0 ? "pos" : (s.pnl_day < 0 ? "neg" : ""));
+      pnlDayEl.textContent = fmtUsd(pnlLiveDay, true);
+      pnlDayEl.className = "kpi-value " + (pnlLiveDay > 0 ? "pos" : (pnlLiveDay < 0 ? "neg" : ""));
       $("dayLabel").textContent = s.day || "--";
       $("dailyLossLimit").textContent = `Límite pérdida diaria: -${fmtUsd(s.max_daily_loss)}`;
 
@@ -953,7 +961,7 @@
       openBadge.textContent = `${s.open_count}/${s.max_open} abiertas`;
       openBadge.className = "badge " + (s.open_count > 0 ? "blue" : "neutral");
       $("streakLabel").textContent = `Racha pérdidas: ${s.loss_streak} / ${s.loss_streak_pause}`;
-      $("rulesCfg").textContent = `Rango: ${Number(s.min_price).toFixed(2)}–${Number(s.max_price).toFixed(2)} | Stake ${fmtUsd(s.stake_usd)}`;
+      $("rulesCfg").textContent = `Regla: <${s.entry_max_remaining ?? 90}s & >${Math.round((s.min_prob ?? 0.97) * 100)}% | Stake ${fmtUsd(s.stake_usd)}`;
 
       // Ventana activa
       if (w) {
@@ -974,6 +982,8 @@
             : (p.in_the_money ? '<span class="badge green">EN GANANCIA</span>' : '<span class="badge red">EN PÉRDIDA</span>');
           const side = p.side === "Up" ? '<span class="badge green">▲ Up</span>' : '<span class="badge red">▼ Down</span>';
           const rem = p.remaining_s > 0 ? `${p.remaining_s} s` : "Resolviendo...";
+          const proj = p.projected_pnl;
+          const projCls = proj === null || proj === undefined ? "muted" : (proj > 0 ? "pos" : (proj < 0 ? "neg" : ""));
           return `
             <tr>
               <td><span class="badge neutral">${esc(p.symbol)}</span></td>
@@ -984,6 +994,7 @@
               <td>${itm}</td>
               <td class="num">${fmtUsd(p.stake)}</td>
               <td class="num">${Number(p.shares).toFixed(3)}</td>
+              <td class="num ${projCls}">${proj === null || proj === undefined ? "--" : fmtUsd(proj, true)}</td>
               <td class="mono">${esc(p.end_local)}</td>
               <td class="num">${esc(rem)}</td>
             </tr>`;
@@ -1023,7 +1034,7 @@
     $("refreshBtn").addEventListener("click", fetchStatus);
     $("toggleAuto").addEventListener("click", () => {
       autoRefresh = !autoRefresh;
-      $("toggleAuto").textContent = `Auto 3s: ${autoRefresh ? "ON" : "OFF"}`;
+      $("toggleAuto").textContent = `Auto 2s: ${autoRefresh ? "ON" : "OFF"}`;
       $("toggleAuto").classList.toggle("active", autoRefresh);
     });
     $("tabTrades").addEventListener("click", () => {
@@ -1066,7 +1077,7 @@
     });
 
     fetchStatus();
-    setInterval(() => { if (autoRefresh) fetchStatus(); }, 3000);
+    setInterval(() => { if (autoRefresh) fetchStatus(); }, 2000);
   </script>
 </body>
 </html>

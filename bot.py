@@ -3,25 +3,19 @@
 Crypto Up/Down 5m — bot multi-activo para Polymarket
 ====================================================
 
-Estrategia: VALOR JUSTO (TWAP 60 s) vs PRECIO DEL MERCADO en mercados 5m de Polymarket
+Estrategia: ALTA PROBABILIDAD EN CIERRE (< 90 s y probabilidad > 97%) en los mercados 5m de Polymarket
 (por defecto: BTC, ETH, SOL, XRP, DOGE, BNB — configurable con ASSETS).
 
   1. Cada mercado de 5 min tiene un precio de referencia oficial K (priceToBeat: TWAP 60 s de Chainlink).
      Gana "Up" si el TWAP final de 60 s >= K.
-  2. Con el precio BTC/ETH/... en USD (promedio Coinbase + Kraken), la volatilidad reciente (sigma/s)
-     y el tiempo restante (tau), se calcula la probabilidad del TWAP final de 60 s.
-  3. Solo evalúa lados FAVORITOS (ask entre MIN_PRICE=0.50 y MAX_PRICE=0.80) y entra únicamente si
-     p_modelo - (ask + comisión) >= MIN_EDGE y pasan TODOS los filtros de liquidez, spread y riesgo.
-  4. Mantiene hasta la resolución oficial de Polymarket (no revende antes).
+  2. Con el precio USD en vivo (promedio Coinbase + Kraken), la volatilidad reciente (sigma/s)
+     y el tiempo restante (tau), se calcula continuamente la probabilidad del TWAP final de 60 s.
+  3. Cuando faltan menos de 90 s (ENTRY_MIN_REMAINING <= tau < ENTRY_MAX_REMAINING) y la probabilidad
+     de "Up" o "Down" supera MIN_PROB (97%), compra en la dirección indicada por esa probabilidad
+     siempre que el ask permita ganancia positiva (cost < 1.0) y pasen los filtros de liquidez/riesgo.
+  4. Mantiene hasta la resolución oficial de Polymarket y calcula PnL realizado y proyectado en vivo.
 
 Por defecto corre en DRY_RUN (paper trading): NO envía órdenes reales.
-
-Uso:
-    pip install -r requirements.txt
-    cp .env.example .env      # edita los valores
-    python bot.py             # corre el bot
-    python bot.py --report    # estadísticas de trades.csv (global y por activo)
-    touch STOP                # detiene nuevas entradas de inmediato
 """
 
 import asyncio
@@ -87,30 +81,31 @@ class Config:
     # Tamaño y riesgo (globales para todos los activos)
     stake_usd: float = _f("STAKE_USD", 1.0)                 # $ por operación (fijo)
     max_daily_loss: float = _f("MAX_DAILY_LOSS", 10.0)      # se detiene el día al perder esto
-    max_trades_day: int = _i("MAX_TRADES_DAY", 120)
-    max_open: int = _i("MAX_OPEN", 6)                       # posiciones sin resolver a la vez
+    max_trades_day: int = _i("MAX_TRADES_DAY", 500)
+    max_open: int = _i("MAX_OPEN", 12)                      # posiciones sin resolver a la vez
     loss_streak_pause: int = _i("LOSS_STREAK_PAUSE", 5)     # pérdidas seguidas → pausa
     pause_minutes: int = _i("PAUSE_MINUTES", 60)
 
     # Modelo
     fee_rate: float = _f("FEE_RATE", 0.05)                  # fee = acciones*rate*p*(1-p). Oficial 5m = 0.05
-    min_edge: float = _f("MIN_EDGE", 0.05)                  # ventaja mínima neta de comisión (en $ por acción)
-    shrink: float = _f("SHRINK", 0.90)                      # 1.0 = confiar 100% en el modelo (solo recorta favoritos)
+    min_prob: float = _f("MIN_PROB", 0.97)                  # probabilidad mínima (> 97%) para entrar
+    min_edge: float = _f("MIN_EDGE", -1.0)                  # desactivado por defecto (solo exige prob > MIN_PROB y cost < 1)
+    shrink: float = _f("SHRINK", 1.0)                       # 1.0 para no limitar la probabilidad por debajo de 97%
     vol_lookback_s: int = _i("VOL_LOOKBACK_S", 900)
     vol_floor: float = _f("VOL_FLOOR", 0.00004)             # sigma mínima por segundo
     vol_max: float = _f("VOL_MAX", 0.00080)                 # sigma máxima: por encima = noticias/caos → no operar
     oracle_basis_sigma: float = _f("ORACLE_BASIS_SIGMA", 0.00025)  # margen incertidumbre feed USD vs Chainlink TWAP
 
-    # Cuándo entrar
-    entry_min_remaining: int = _i("ENTRY_MIN_REMAINING", 45)    # no entrar en los últimos 45 s
-    entry_max_remaining: int = _i("ENTRY_MAX_REMAINING", 210)   # no entrar en los primeros 90 s
-    min_price: float = _f("MIN_PRICE", 0.50)                # solo lados favoritos (>= 0.50)
-    max_price: float = _f("MAX_PRICE", 0.80)                # ni > 0.80
-    max_spread: float = _f("MAX_SPREAD", 0.03)
-    min_depth_usd: float = _f("MIN_DEPTH_USD", 5.0)         # liquidez en el ask (hasta +1 centavo)
+    # Cuándo entrar (< 90 s restantes y probabilidad > 97%)
+    entry_min_remaining: int = _i("ENTRY_MIN_REMAINING", 3)     # evitar los últimos 3 s donde la orden no alcanza a llenar
+    entry_max_remaining: int = _i("ENTRY_MAX_REMAINING", 90)    # entrar solo cuando falten < 90 s para el cierre
+    min_price: float = _f("MIN_PRICE", 0.01)
+    max_price: float = _f("MAX_PRICE", 0.99)                # nunca comprar a $1.00 (ganancia 0)
+    max_spread: float = _f("MAX_SPREAD", 0.08)
+    min_depth_usd: float = _f("MIN_DEPTH_USD", 2.0)         # liquidez mínima en el ask (hasta +1 centavo)
     max_feed_age_s: float = _f("MAX_FEED_AGE_S", 15.0)      # tolera pares con menor frecuencia de tick (BNB/DOGE)
     max_feed_divergence: float = _f("MAX_FEED_DIVERGENCE", 0.0025)  # Coinbase vs Kraken (USD)
-    tick_interval_s: float = _f("TICK_INTERVAL_S", 2.0)
+    tick_interval_s: float = _f("TICK_INTERVAL_S", 1.0)
 
     trades_csv: str = _data_path("TRADES_CSV", "trades.csv")
     windows_csv: str = _data_path("WINDOWS_CSV", "windows.csv")
@@ -536,8 +531,8 @@ class Bot:
         mode = "PAPER (sin dinero real)" if CFG.dry_run else "REAL"
         assets_lbl = ", ".join(a.upper() for a in self.assets)
         log.info(
-            f"Modo {mode} | activos [{assets_lbl}] | stake ${CFG.stake_usd} | "
-            f"rango [{CFG.min_price:.2f}-{CFG.max_price:.2f}] | min_edge {CFG.min_edge} | fee_rate {CFG.fee_rate}"
+            f"Modo {mode} | activos [{assets_lbl}] | regla: <{CFG.entry_max_remaining}s y prob >{CFG.min_prob:.0%} | "
+            f"stake ${CFG.stake_usd} | max_price {CFG.max_price:.2f} | fee_rate {CFG.fee_rate}"
         )
         if not CFG.dry_run and (not CFG.private_key or not CFG.wallet):
             sys.exit("Faltan POLYMARKET_PRIVATE_KEY / POLYMARKET_WALLET_ADDRESS en .env")
@@ -679,13 +674,17 @@ class Bot:
         ]
 
         open_positions = []
+        open_projected_pnl = 0.0
         for pos in self.risk.s["open"]:
             pa = pos.get("asset") or asset_from_slug(pos.get("slug", ""))
             cur_px = self.feed.price(pa) if pa in self.feed.last else None
             rem_pos = int(pos["end"] - now)
             in_the_money = None
+            proj_pnl = 0.0
             if cur_px is not None and pos.get("strike") is not None:
                 in_the_money = (cur_px >= pos["strike"]) if pos["side"] == "Up" else (cur_px < pos["strike"])
+                proj_pnl = (pos["shares"] - pos["stake"]) if in_the_money else -pos["stake"]
+                open_projected_pnl += proj_pnl
             open_positions.append({
                 **pos,
                 "asset": pa,
@@ -694,6 +693,7 @@ class Bot:
                 "end_local": datetime.fromtimestamp(pos["end"], tz=tz).strftime("%H:%M:%S"),
                 "remaining_s": rem_pos,
                 "in_the_money": in_the_money,
+                "projected_pnl": round(proj_pnl, 4) if in_the_money is not None else None,
             })
 
         recent_trades = []
@@ -717,6 +717,8 @@ class Bot:
 
         pnl_total = self.risk.s["pnl_total"]
         pnl_day = self.risk.s["pnl_day"]
+        pnl_live_total = pnl_total + open_projected_pnl
+        pnl_live_day = pnl_day + open_projected_pnl
 
         return {
             "status": "ok",
@@ -743,8 +745,11 @@ class Bot:
                 "day": self.risk.s["day"],
                 "pnl_day": round(pnl_day, 4),
                 "pnl_total": round(pnl_total, 4),
-                "verdict": "GANANDO" if pnl_total > 0.0001 else ("PERDIENDO" if pnl_total < -0.0001 else "NEUTRO"),
-                "day_verdict": "GANANDO" if pnl_day > 0.0001 else ("PERDIENDO" if pnl_day < -0.0001 else "NEUTRO"),
+                "open_projected_pnl": round(open_projected_pnl, 4),
+                "pnl_live_day": round(pnl_live_day, 4),
+                "pnl_live_total": round(pnl_live_total, 4),
+                "verdict": "GANANDO" if pnl_live_total > 0.0001 else ("PERDIENDO" if pnl_live_total < -0.0001 else "NEUTRO"),
+                "day_verdict": "GANANDO" if pnl_live_day > 0.0001 else ("PERDIENDO" if pnl_live_day < -0.0001 else "NEUTRO"),
                 "trades_day": self.risk.s["trades_day"],
                 "max_trades_day": CFG.max_trades_day,
                 "max_daily_loss": CFG.max_daily_loss,
@@ -753,6 +758,8 @@ class Bot:
                 "open_count": len(self.risk.s["open"]),
                 "max_open": CFG.max_open,
                 "stake_usd": CFG.stake_usd,
+                "min_prob": CFG.min_prob,
+                "entry_max_remaining": CFG.entry_max_remaining,
                 "min_edge": CFG.min_edge,
                 "min_price": CFG.min_price,
                 "max_price": CFG.max_price,
@@ -926,8 +933,8 @@ class Bot:
 
         if self.traded_window.get(asset) == ws_ts:
             return skip("ya se operó esta ventana")
-        if not (CFG.entry_min_remaining <= remaining <= CFG.entry_max_remaining):
-            return skip("fuera de la franja de entrada")
+        if not (CFG.entry_min_remaining <= remaining < CFG.entry_max_remaining):
+            return skip(f"esperando < {CFG.entry_max_remaining} s (faltan {int(remaining)} s)")
 
         ok, why = self.risk.can_trade()
         if not ok:
@@ -946,6 +953,16 @@ class Bot:
 
         twap_cur = self.feed.twap_since(asset, ws_ts + WINDOW - TWAP_WINDOW) if remaining < TWAP_WINDOW else None
         p_up = prob_up(S, mkt.strike, sigma, remaining, CFG.shrink, twap_cur, CFG.oracle_basis_sigma)
+        p_down = 1.0 - p_up
+
+        # Dirección marcada por la probabilidad dominante
+        if p_up >= p_down:
+            target_side, target_p = "Up", p_up
+        else:
+            target_side, target_p = "Down", p_down
+
+        if target_p <= CFG.min_prob:
+            return skip(f"prob. {target_side} {target_p:.1%} <= {CFG.min_prob:.0%}")
 
         try:
             books = await asyncio.gather(
@@ -960,33 +977,29 @@ class Bot:
             "down_ask": books[1]["ask"] if books[1] else None,
         }
 
-        best = None
-        any_book = False
-        for side, book, p in (("Up", books[0], p_up), ("Down", books[1], 1 - p_up)):
-            if not book:
-                continue
-            any_book = True
-            if not (CFG.min_price <= book["ask"] <= CFG.max_price):
-                continue
-            cost = cost_per_share(book["ask"], CFG.fee_rate)
-            edge = p - cost
-            st["best_edge"] = max(st["best_edge"], edge)
-            if best is None or edge > best["edge"]:
-                best = {"asset": asset, "market": mkt, "st": st, "side": side, "book": book,
-                        "p": p, "cost": cost, "edge": edge, "spot": S, "sigma": sigma, "remaining": remaining}
-        if not any_book:
-            return skip("libro vacío")
-        if best is None:
-            return skip("precio fuera de rango")
+        b = books[0] if target_side == "Up" else books[1]
+        if not b:
+            return skip(f"libro vacío ({target_side})")
+        if not (CFG.min_price <= b["ask"] <= CFG.max_price):
+            return skip(f"ask {b['ask']:.2f} fuera de rango ({CFG.min_price:.2f}-{CFG.max_price:.2f})")
 
-        b = best["book"]
-        if best["edge"] < CFG.min_edge:
-            return skip(f"ventaja insuficiente ({best['edge']:.3f})")
+        cost = cost_per_share(b["ask"], CFG.fee_rate)
+        if cost >= 1.0:
+            return skip(f"sin margen de ganancia (costo {cost:.4f} >= 1.00)")
+        edge = target_p - cost
+        st["best_edge"] = max(st["best_edge"], edge)
+
+        if edge < CFG.min_edge:
+            return skip(f"ventaja insuficiente ({edge:.3f})")
         if b["spread"] > CFG.max_spread:
-            return skip("spread ancho")
+            return skip(f"spread ancho ({b['spread']:.2f})")
         if b["depth_usd"] < CFG.min_depth_usd:
-            return skip("poca liquidez")
-        return best
+            return skip(f"poca liquidez (${b['depth_usd']:.2f})")
+
+        return {
+            "asset": asset, "market": mkt, "st": st, "side": target_side, "book": b,
+            "p": target_p, "cost": cost, "edge": edge, "spot": S, "sigma": sigma, "remaining": remaining,
+        }
 
     async def tick(self, http):
         now = time.time()
@@ -999,9 +1012,9 @@ class Bot:
             return_exceptions=True,
         )
 
-        # Fase 2: ejecutar candidatos ordenados de mayor a menor ventaja (control de riesgo atómico)
+        # Fase 2: ejecutar candidatos ordenados de mayor a menor probabilidad (control de riesgo atómico)
         candidates = [r for r in results if isinstance(r, dict)]
-        candidates.sort(key=lambda x: x["edge"], reverse=True)
+        candidates.sort(key=lambda x: x["p"], reverse=True)
 
         for cand in candidates:
             asset = cand["asset"]
@@ -1024,8 +1037,8 @@ class Bot:
                 continue
             fresh_cost = cost_per_share(fresh["ask"], CFG.fee_rate)
             fresh_edge = cand["p"] - fresh_cost
-            if fresh_edge < CFG.min_edge or not (CFG.min_price <= fresh["ask"] <= CFG.max_price):
-                st["reason"] = "ventaja desapareció al confirmar"
+            if fresh_cost >= 1.0 or fresh_edge < CFG.min_edge or not (CFG.min_price <= fresh["ask"] <= CFG.max_price):
+                st["reason"] = "ask ya no rentable al confirmar"
                 continue
 
             ok, fill_px, shares, detail = await self.exe.buy(mkt.tokens[cand["side"]], CFG.stake_usd, fresh["ask"])
@@ -1053,9 +1066,9 @@ class Bot:
     async def settler(self, http):
         """Resuelve posiciones abiertas únicamente con el resultado oficial de Polymarket."""
         while True:
-            await asyncio.sleep(15)
+            await asyncio.sleep(10)
             for pos in list(self.risk.s["open"]):
-                if time.time() < pos["end"] + 15:
+                if time.time() < pos["end"] + 10:
                     continue
                 winner = None
                 try:

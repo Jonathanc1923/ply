@@ -2,7 +2,7 @@
 
 Bot automatizado en Python para los mercados **Up/Down de 5 minutos** en Polymarket (**BTC, ETH, SOL, XRP, DOGE y BNB**, configurable vía `ASSETS`), basado en valoración por probabilidad log-normal para TWAP de 60 s (feeds USD de Coinbase + Kraken, `priceToBeat` y resolución oficial de Polymarket) frente al libro de órdenes CLOB.
 
-Corre por defecto en modo **paper trading** (`DRY_RUN=true`) sin dinero real y solo evalúa lados favoritos (`MIN_PRICE=0.50` a `MAX_PRICE=0.80`).
+Corre por defecto en modo **paper trading** (`DRY_RUN=true`) sin dinero real y abre operación cuando faltan **menos de 90 segundos** y la probabilidad supera **97%** (`MIN_PROB=0.97`) en la dirección dominante (`Up` o `Down`).
 
 ## Despliegue en Render
 

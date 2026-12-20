@@ -1,13 +1,6 @@
 services:
-  # Despliegue listo para Render Blueprint (multi-activo 5m).
+  # Despliegue listo para Render Blueprint (multi-activo 5m: <90s y prob >97%).
   # Región "frankfurt" para evitar el geobloqueo de Polymarket en EE. UU.
-  #
-  # Nota:
-  # - Como Web Service en plan "free", Render puede suspender el servicio tras 15 min
-  #   sin tráfico HTTP y el disco local se reinicia en cada deploy.
-  # - Para operación continua 24/7 (especialmente con dinero real), cambia `type: worker`
-  #   y `plan: starter` (o mantén `web` en plan `starter` y agrega un Persistent Disk
-  #   montado en /var/data con DATA_DIR=/var/data).
   - type: web
     name: polymarket-btc5m-bot
     runtime: python
@@ -32,19 +25,21 @@ services:
       - key: MAX_DAILY_LOSS
         value: "10"
       - key: MAX_TRADES_DAY
-        value: "120"
+        value: "500"
       - key: MAX_OPEN
-        value: "6"
+        value: "12"
       - key: LOSS_STREAK_PAUSE
         value: "5"
       - key: PAUSE_MINUTES
         value: "60"
       - key: FEE_RATE
         value: "0.05"
+      - key: MIN_PROB
+        value: "0.97"
       - key: MIN_EDGE
-        value: "0.05"
+        value: "-1.0"
       - key: SHRINK
-        value: "0.90"
+        value: "1.0"
       - key: VOL_LOOKBACK_S
         value: "900"
       - key: VOL_FLOOR
@@ -54,22 +49,22 @@ services:
       - key: ORACLE_BASIS_SIGMA
         value: "0.00025"
       - key: ENTRY_MIN_REMAINING
-        value: "45"
+        value: "3"
       - key: ENTRY_MAX_REMAINING
-        value: "210"
+        value: "90"
       - key: MIN_PRICE
-        value: "0.50"
+        value: "0.01"
       - key: MAX_PRICE
-        value: "0.80"
+        value: "0.99"
       - key: MAX_SPREAD
-        value: "0.03"
+        value: "0.08"
       - key: MIN_DEPTH_USD
-        value: "5"
+        value: "2"
       - key: MAX_FEED_AGE_S
         value: "15"
       - key: MAX_FEED_DIVERGENCE
         value: "0.0025"
       - key: TICK_INTERVAL_S
-        value: "2.0"
+        value: "1.0"
       - key: TZ_NAME
         value: America/Lima
