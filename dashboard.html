@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Polymarket BTC 5m Bot — Panel en Vivo</title>
+  <title>Polymarket 5m Multi-Activo — Panel en Vivo</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -33,7 +33,7 @@
       -webkit-font-smoothing: antialiased;
     }
     .wrap {
-      max-width: 1320px;
+      max-width: 1360px;
       margin: 0 auto;
       padding: 18px 16px 48px;
     }
@@ -95,10 +95,10 @@
     .badge {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       padding: 3px 9px;
       border-radius: 999px;
-      font-size: 0.74rem;
+      font-size: 0.72rem;
       font-weight: 700;
       letter-spacing: 0.03em;
       text-transform: uppercase;
@@ -144,18 +144,25 @@
       gap: 12px;
       margin-bottom: 14px;
     }
+    .grid-markets {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
     .grid-2 {
       display: grid;
       grid-template-columns: 1.55fr 1fr;
       gap: 12px;
       margin-bottom: 14px;
     }
-    @media (max-width: 980px) {
+    @media (max-width: 1024px) {
       .grid-kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-markets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid-2 { grid-template-columns: 1fr; }
     }
-    @media (max-width: 540px) {
-      .grid-kpi { grid-template-columns: 1fr; }
+    @media (max-width: 600px) {
+      .grid-kpi, .grid-markets { grid-template-columns: 1fr; }
     }
 
     .card {
@@ -166,6 +173,7 @@
     }
     .card-title {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
@@ -196,45 +204,55 @@
     .muted { color: var(--muted); }
     .mono { font-family: var(--mono); }
 
-    .market-grid {
-      display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      gap: 12px;
-      margin-top: 10px;
-    }
-    @media (max-width: 980px) {
-      .market-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    }
-    .metric-box {
+    .asset-card {
       background: var(--card-2);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px 12px;
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
     }
-    .metric-box .label {
-      font-size: 0.72rem;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
+    .asset-card.traded { border-color: rgba(16, 185, 129, 0.45); }
+    .asset-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
-    .metric-box .val {
-      margin-top: 4px;
+    .asset-sym {
+      font-size: 0.98rem;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .asset-price {
       font-family: var(--mono);
-      font-size: 1.05rem;
-      font-weight: 600;
+      font-size: 1.1rem;
+      font-weight: 700;
     }
-    .metric-box .sub {
-      margin-top: 2px;
+    .asset-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.77rem;
+      color: var(--muted);
+    }
+    .asset-reason {
       font-size: 0.75rem;
       color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .bar-track {
-      height: 8px;
+      height: 7px;
       background: #1e293b;
       border-radius: 999px;
       overflow: hidden;
-      margin-top: 8px;
+      margin-top: 4px;
     }
     .bar-fill {
       height: 100%;
@@ -243,20 +261,15 @@
     }
     .prob-bar {
       display: flex;
-      height: 10px;
+      height: 7px;
       border-radius: 999px;
       overflow: hidden;
       background: #1e293b;
-      margin-top: 8px;
     }
     .prob-up { background: var(--green); transition: width 0.4s ease; }
     .prob-down { background: var(--red); transition: width 0.4s ease; }
 
-    .chart-box {
-      width: 100%;
-      height: 210px;
-      position: relative;
-    }
+    .chart-box { width: 100%; height: 210px; position: relative; }
     .chart-empty {
       height: 190px;
       display: flex;
@@ -284,11 +297,7 @@
       position: relative;
       overflow: hidden;
     }
-    .cal-fill {
-      height: 100%;
-      background: var(--blue);
-      border-radius: 999px;
-    }
+    .cal-fill { height: 100%; background: var(--blue); border-radius: 999px; }
 
     .tabs {
       display: flex;
@@ -298,10 +307,14 @@
       gap: 10px;
       margin-bottom: 12px;
     }
-    .tab-group {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
+    .tab-group { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    select.filter-select {
+      background: var(--card-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 0.82rem;
     }
     .table-wrap {
       overflow-x: auto;
@@ -312,7 +325,7 @@
       width: 100%;
       border-collapse: collapse;
       font-size: 0.82rem;
-      min-width: 780px;
+      min-width: 720px;
     }
     th, td {
       padding: 9px 11px;
@@ -323,7 +336,7 @@
     th {
       background: var(--card-2);
       color: var(--muted);
-      font-size: 0.73rem;
+      font-size: 0.72rem;
       font-weight: 600;
       text-transform: uppercase;
       letter-spacing: 0.04em;
@@ -375,7 +388,7 @@
   <div class="wrap">
     <header>
       <div class="brand">
-        <h1>Polymarket BTC 5m</h1>
+        <h1>Polymarket 5m Multi-Activo</h1>
         <span id="modeBadge" class="badge amber">CARGANDO</span>
         <span id="verdictBadge" class="badge neutral">NEUTRO</span>
         <span id="liveBadge" class="badge blue"><span class="dot pulse"></span>EN VIVO</span>
@@ -436,53 +449,22 @@
           <span>Actividad Hoy</span>
           <span id="openCountBadge" class="badge neutral">0 abiertas</span>
         </div>
-        <div id="tradesDay" class="kpi-value">0 / 60</div>
+        <div id="tradesDay" class="kpi-value">0 / 120</div>
         <div class="kpi-sub">
           <span id="streakLabel">Racha pérdidas: 0 / 5</span>
-          <span id="stakeCfg">Stake: $1.00</span>
+          <span id="rulesCfg">Rango: 0.50–0.80</span>
         </div>
       </div>
     </section>
 
-    <!-- Mercado en vivo -->
+    <!-- Ventana activa de 5 min (todos los activos) -->
     <section class="card section-gap">
       <div class="card-title">
         <span>Ventana Activa de 5 Minutos</span>
-        <span id="marketSlug" class="mono muted">Esperando mercado...</span>
+        <span id="windowHeader" class="mono">--:--:-- → --:--:-- | -- s</span>
       </div>
-      <div class="market-grid">
-        <div class="metric-box">
-          <div class="label">BTC Spot</div>
-          <div id="btcPrice" class="val">--</div>
-          <div id="feedSources" class="sub">Coinbase: -- | Kraken: --</div>
-        </div>
-        <div class="metric-box">
-          <div class="label">Strike (Apertura)</div>
-          <div id="marketStrike" class="val">--</div>
-          <div id="strikeDelta" class="sub">Δ vs strike: --</div>
-        </div>
-        <div class="metric-box">
-          <div class="label">Tiempo Restante</div>
-          <div id="marketRemaining" class="val">--</div>
-          <div id="marketWindowHours" class="sub">Ventana: --</div>
-          <div class="bar-track"><div id="windowBar" class="bar-fill" style="width:0%"></div></div>
-        </div>
-        <div class="metric-box">
-          <div class="label">Modelo Up / Down</div>
-          <div id="modelProb" class="val">-- / --</div>
-          <div id="bookAsks" class="sub">Ask Up: -- | Down: --</div>
-          <div class="prob-bar">
-            <div id="probUpBar" class="prob-up" style="width:50%"></div>
-            <div id="probDownBar" class="prob-down" style="width:50%"></div>
-          </div>
-        </div>
-        <div class="metric-box">
-          <div class="label">Estado Evaluación</div>
-          <div id="bestEdge" class="val">Edge: --</div>
-          <div id="skipReason" class="sub">Esperando datos...</div>
-          <div id="volInfo" class="sub">Volatilidad: --</div>
-        </div>
-      </div>
+      <div class="bar-track"><div id="windowBar" class="bar-fill" style="width:0%"></div></div>
+      <div id="marketsGrid" class="grid-markets"></div>
     </section>
 
     <!-- Posiciones abiertas -->
@@ -495,10 +477,11 @@
         <table>
           <thead>
             <tr>
+              <th>Activo</th>
               <th>Mercado</th>
               <th>Lado</th>
               <th class="num">Strike</th>
-              <th class="num">BTC Actual</th>
+              <th class="num">Precio Actual</th>
               <th>Estado En Vivo</th>
               <th class="num">Stake</th>
               <th class="num">Acciones</th>
@@ -507,6 +490,33 @@
             </tr>
           </thead>
           <tbody id="openBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Rendimiento por activo -->
+    <section class="card section-gap">
+      <div class="card-title">
+        <span>Rendimiento por Activo</span>
+        <span class="muted">Comparativa de aciertos y PnL por moneda</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Activo</th>
+              <th class="num">Abiertas</th>
+              <th class="num">Cerradas</th>
+              <th class="num">W / L</th>
+              <th class="num">Aciertos</th>
+              <th class="num">Prob. Modelo</th>
+              <th class="num">Costo Medio</th>
+              <th class="num">Apostado</th>
+              <th class="num">PnL</th>
+              <th class="num">ROI</th>
+            </tr>
+          </thead>
+          <tbody id="byAssetBody"></tbody>
         </table>
       </div>
     </section>
@@ -540,11 +550,16 @@
           <button id="tabTrades" class="btn active" type="button">Operaciones (<span id="tradesCount">0</span>)</button>
           <button id="tabWindows" class="btn" type="button">Ventanas Evaluadas (<span id="windowsCount">0</span>)</button>
         </div>
-        <div id="tradeFilters" class="tab-group">
-          <button class="btn active" data-filter="ALL" type="button">Todas</button>
-          <button class="btn" data-filter="WIN" type="button">Ganadas</button>
-          <button class="btn" data-filter="LOSS" type="button">Perdidas</button>
-          <button class="btn" data-filter="OPEN" type="button">Abiertas</button>
+        <div class="tab-group">
+          <select id="assetFilter" class="filter-select" title="Filtrar por activo">
+            <option value="ALL">Todos los activos</option>
+          </select>
+          <div id="tradeFilters" class="tab-group">
+            <button class="btn active" data-filter="ALL" type="button">Todas</button>
+            <button class="btn" data-filter="WIN" type="button">Ganadas</button>
+            <button class="btn" data-filter="LOSS" type="button">Perdidas</button>
+            <button class="btn" data-filter="OPEN" type="button">Abiertas</button>
+          </div>
         </div>
       </div>
 
@@ -552,6 +567,7 @@
         <table>
           <thead>
             <tr>
+              <th>Activo</th>
               <th>Hora Apertura</th>
               <th>Hora Cierre</th>
               <th>Mercado</th>
@@ -568,7 +584,7 @@
             </tr>
           </thead>
           <tbody id="tradesBody">
-            <tr><td colspan="13" class="muted" style="text-align:center;padding:24px;">Todavía no hay operaciones registradas.</td></tr>
+            <tr><td colspan="14" class="muted" style="text-align:center;padding:24px;">Todavía no hay operaciones registradas.</td></tr>
           </tbody>
         </table>
       </div>
@@ -577,6 +593,7 @@
         <table>
           <thead>
             <tr>
+              <th>Activo</th>
               <th>Hora Ventana</th>
               <th>Mercado</th>
               <th class="num">Strike</th>
@@ -586,7 +603,7 @@
             </tr>
           </thead>
           <tbody id="windowsBody">
-            <tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">Todavía no hay ventanas cerradas registradas.</td></tr>
+            <tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">Todavía no hay ventanas cerradas registradas.</td></tr>
           </tbody>
         </table>
       </div>
@@ -609,7 +626,9 @@
     let autoRefresh = true;
     let activeTab = "trades";
     let tradeFilter = "ALL";
+    let assetFilter = "ALL";
     let lastData = null;
+    let knownAssetsKey = "";
 
     const $ = (id) => document.getElementById(id);
 
@@ -626,9 +645,12 @@
       return `${sign}$${Math.abs(n).toFixed(2)}`;
     }
 
-    function fmtPrice(v) {
+    function fmtAssetPrice(v) {
       if (v === null || v === undefined || v === "" || Number.isNaN(Number(v))) return "--";
-      return "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const n = Number(v);
+      const abs = Math.abs(n);
+      const dec = abs >= 100 ? 2 : (abs >= 1 ? 3 : (abs >= 0.1 ? 4 : 5));
+      return "$" + n.toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec });
     }
 
     function fmtPct(v, dec = 1) {
@@ -648,6 +670,97 @@
 
     function getToken() {
       return sessionStorage.getItem("report_token") || "";
+    }
+
+    function syncAssetDropdown(assets) {
+      const key = (assets || []).join(",");
+      if (key === knownAssetsKey) return;
+      knownAssetsKey = key;
+      const sel = $("assetFilter");
+      const cur = sel.value;
+      sel.innerHTML = '<option value="ALL">Todos los activos</option>' +
+        (assets || []).map((a) => `<option value="${esc(a)}">${esc(a.toUpperCase())}</option>`).join("");
+      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+    }
+
+    function renderMarkets(markets) {
+      const grid = $("marketsGrid");
+      if (!markets || markets.length === 0) {
+        grid.innerHTML = '<div class="muted">Cargando mercados...</div>';
+        return;
+      }
+      grid.innerHTML = markets.map((m) => {
+        let deltaHtml = '<span class="muted">Δ --</span>';
+        if (m.price && m.strike) {
+          const pct = ((m.price - m.strike) / m.strike) * 100;
+          const cls = pct >= 0 ? "pos" : "neg";
+          deltaHtml = `<span class="${cls} mono">${pct >= 0 ? "+" : ""}${pct.toFixed(3)}%</span>`;
+        }
+        const upPct = m.p_up !== null ? (m.p_up * 100).toFixed(1) : "50.0";
+        const dnPct = m.p_down !== null ? (m.p_down * 100).toFixed(1) : "50.0";
+        const probTxt = m.p_up !== null ? `▲ ${fmtPct(m.p_up, 0)} / ▼ ${fmtPct(m.p_down, 0)}` : "-- / --";
+        const upAsk = m.up_ask !== null && m.up_ask !== undefined ? Number(m.up_ask).toFixed(2) : "--";
+        const dnAsk = m.down_ask !== null && m.down_ask !== undefined ? Number(m.down_ask).toFixed(2) : "--";
+        const edgeTxt = m.best_edge !== null ? `${m.best_edge >= 0 ? "+" : ""}${m.best_edge.toFixed(3)}` : "--";
+        const statusBadge = m.traded
+          ? '<span class="badge green">OPERADA</span>'
+          : (m.strike ? '<span class="badge neutral">ACTIVA</span>' : '<span class="badge amber">SIN STRIKE</span>');
+        const volTxt = m.sigma_s !== null
+          ? `σ ${m.sigma_s.toFixed(5)}`
+          : `vol ${m.vol_samples}/${m.vol_required}s`;
+        return `
+          <div class="asset-card ${m.traded ? "traded" : ""}">
+            <div class="asset-head">
+              <span class="asset-sym">${esc(m.symbol)} ${statusBadge}</span>
+              <span class="asset-price">${fmtAssetPrice(m.price)}</span>
+            </div>
+            <div class="asset-row">
+              <span>Strike: <span class="mono">${fmtAssetPrice(m.strike)}</span></span>
+              ${deltaHtml}
+            </div>
+            <div class="asset-row">
+              <span>CB ${fmtAssetPrice(m.coinbase)}</span>
+              <span>KR ${fmtAssetPrice(m.kraken)}</span>
+            </div>
+            <div class="asset-row">
+              <span>Mod: <span class="mono">${probTxt}</span></span>
+              <span>Ask: <span class="mono">${upAsk} / ${dnAsk}</span></span>
+            </div>
+            <div class="prob-bar">
+              <div class="prob-up" style="width:${upPct}%"></div>
+              <div class="prob-down" style="width:${dnPct}%"></div>
+            </div>
+            <div class="asset-row">
+              <span class="asset-reason" title="${esc(m.last_skip_reason)}">${esc(m.traded ? "Operada esta ventana" : (m.last_skip_reason || "Evaluando..."))}</span>
+              <span class="mono">E:${edgeTxt} | ${volTxt}</span>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    function renderByAsset(rows) {
+      if (!rows || rows.length === 0) {
+        $("byAssetBody").innerHTML = '<tr><td colspan="10" class="muted" style="text-align:center;padding:18px;">Sin activos configurados.</td></tr>';
+        return;
+      }
+      $("byAssetBody").innerHTML = rows.map((r) => {
+        const pnlCls = r.pnl > 0 ? "pos" : (r.pnl < 0 ? "neg" : "muted");
+        const roiTxt = r.roi !== null ? `${r.roi >= 0 ? "+" : ""}${(r.roi * 100).toFixed(1)}%` : "--";
+        const roiCls = r.roi === null ? "muted" : (r.roi >= 0 ? "pos" : "neg");
+        return `
+          <tr>
+            <td><span class="badge neutral">${esc(r.symbol)}</span></td>
+            <td class="num">${r.open}</td>
+            <td class="num">${r.closed}</td>
+            <td class="num">${r.wins}W / ${r.losses}L</td>
+            <td class="num">${r.win_rate !== null ? fmtPct(r.win_rate, 1) : "--"}</td>
+            <td class="num">${r.avg_p_model !== null ? fmtPct(r.avg_p_model, 1) : "--"}</td>
+            <td class="num">${r.avg_cost !== null ? r.avg_cost.toFixed(3) : "--"}</td>
+            <td class="num">${fmtUsd(r.staked)}</td>
+            <td class="num ${pnlCls}">${fmtUsd(r.pnl, true)}</td>
+            <td class="num ${roiCls}">${roiTxt}</td>
+          </tr>`;
+      }).join("");
     }
 
     function renderChart(points) {
@@ -679,7 +792,7 @@
         const cx = xOf(idx + 1).toFixed(1);
         const cy = yOf(p.cum_pnl).toFixed(1);
         const col = p.result === "WIN" ? "#10b981" : "#ef4444";
-        return `<circle cx="${cx}" cy="${cy}" r="3" fill="${col}"><title>${esc(p.t)} | ${esc(p.result)} | PnL ${fmtUsd(p.pnl, true)} | Acum ${fmtUsd(p.cum_pnl, true)}</title></circle>`;
+        return `<circle cx="${cx}" cy="${cy}" r="3" fill="${col}"><title>[${esc((p.asset || "").toUpperCase())}] ${esc(p.t)} | ${esc(p.result)} | PnL ${fmtUsd(p.pnl, true)} | Acum ${fmtUsd(p.cum_pnl, true)}</title></circle>`;
       }).join("");
 
       $("chartRange").textContent = `Min ${fmtUsd(minV, true)} / Max ${fmtUsd(maxV, true)}`;
@@ -717,11 +830,13 @@
     function renderTrades(trades) {
       const filtered = (trades || []).filter((t) => {
         const res = t.result || "OPEN";
-        return tradeFilter === "ALL" || res === tradeFilter;
+        const okRes = tradeFilter === "ALL" || res === tradeFilter;
+        const okAsset = assetFilter === "ALL" || (t.asset || "").toLowerCase() === assetFilter;
+        return okRes && okAsset;
       });
       $("tradesCount").textContent = (trades || []).length;
       if (filtered.length === 0) {
-        $("tradesBody").innerHTML = '<tr><td colspan="13" class="muted" style="text-align:center;padding:24px;">No hay operaciones para este filtro.</td></tr>';
+        $("tradesBody").innerHTML = '<tr><td colspan="14" class="muted" style="text-align:center;padding:24px;">No hay operaciones para este filtro.</td></tr>';
         return;
       }
       $("tradesBody").innerHTML = filtered.map((t) => {
@@ -736,12 +851,13 @@
         const pnlCls = pnlNum === null ? "muted" : (pnlNum > 0 ? "pos" : (pnlNum < 0 ? "neg" : ""));
         return `
           <tr>
+            <td><span class="badge neutral">${esc(t.symbol)}</span></td>
             <td class="mono">${esc(t.opened_local || t.opened_at)}</td>
             <td class="mono muted">${esc(t.closed_local || "--")}</td>
             <td class="mono">${esc(t.slug)}</td>
             <td>${sideBadge}</td>
-            <td class="num">${fmtPrice(t.strike)}</td>
-            <td class="num">${fmtPrice(t.spot)}</td>
+            <td class="num">${fmtAssetPrice(t.strike)}</td>
+            <td class="num">${fmtAssetPrice(t.spot)}</td>
             <td class="num">${t.p_model ? fmtPct(t.p_model, 1) : "--"}</td>
             <td class="num">${t.ask ? Number(t.ask).toFixed(2) : "--"}</td>
             <td class="num">${t.edge ? (Number(t.edge) >= 0 ? "+" : "") + Number(t.edge).toFixed(3) : "--"}</td>
@@ -754,20 +870,24 @@
     }
 
     function renderWindows(windows) {
+      const filtered = (windows || []).filter((w) =>
+        assetFilter === "ALL" || (w.asset || "").toLowerCase() === assetFilter
+      );
       $("windowsCount").textContent = (windows || []).length;
-      if (!windows || windows.length === 0) {
-        $("windowsBody").innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">Todavía no hay ventanas cerradas registradas.</td></tr>';
+      if (filtered.length === 0) {
+        $("windowsBody").innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">Todavía no hay ventanas cerradas registradas.</td></tr>';
         return;
       }
-      $("windowsBody").innerHTML = windows.map((w) => {
+      $("windowsBody").innerHTML = filtered.map((w) => {
         const traded = String(w.traded).toLowerCase() === "true";
         const edgeVal = Number(w.best_edge);
         const edgeTxt = Number.isFinite(edgeVal) && edgeVal > -0.99 ? (edgeVal >= 0 ? "+" : "") + edgeVal.toFixed(4) : "--";
         return `
           <tr>
+            <td><span class="badge neutral">${esc(w.symbol)}</span></td>
             <td class="mono">${esc(w.time_local)}</td>
             <td class="mono">${esc(w.slug)}</td>
-            <td class="num">${fmtPrice(w.strike)}</td>
+            <td class="num">${fmtAssetPrice(w.strike)}</td>
             <td>${traded ? '<span class="badge green">SÍ</span>' : '<span class="badge neutral">NO</span>'}</td>
             <td class="num">${edgeTxt}</td>
             <td class="muted">${esc(w.last_skip_reason || "--")}</td>
@@ -778,8 +898,9 @@
     function render(d) {
       lastData = d;
       const s = d.summary;
-      const f = d.feed;
-      const m = d.market;
+      const w = d.window;
+
+      syncAssetDropdown(d.assets);
 
       const modeBadge = $("modeBadge");
       modeBadge.textContent = d.mode === "real" ? "MODO REAL" : "PAPER TRADING";
@@ -829,51 +950,18 @@
 
       $("tradesDay").textContent = `${s.trades_day} / ${s.max_trades_day}`;
       const openBadge = $("openCountBadge");
-      openBadge.textContent = `${s.open_count} abiertas`;
+      openBadge.textContent = `${s.open_count}/${s.max_open} abiertas`;
       openBadge.className = "badge " + (s.open_count > 0 ? "blue" : "neutral");
       $("streakLabel").textContent = `Racha pérdidas: ${s.loss_streak} / ${s.loss_streak_pause}`;
-      $("stakeCfg").textContent = `Stake: ${fmtUsd(s.stake_usd)}`;
+      $("rulesCfg").textContent = `Rango: ${Number(s.min_price).toFixed(2)}–${Number(s.max_price).toFixed(2)} | Stake ${fmtUsd(s.stake_usd)}`;
 
-      // Mercado en vivo
-      $("btcPrice").textContent = fmtPrice(f.btc_price);
-      $("feedSources").textContent = `CB: ${fmtPrice(f.coinbase)} | KR: ${fmtPrice(f.kraken)}`;
-
-      if (m) {
-        $("marketSlug").textContent = m.slug;
-        $("marketStrike").textContent = fmtPrice(m.strike);
-        if (f.btc_price && m.strike) {
-          const diff = f.btc_price - m.strike;
-          const pct = (diff / m.strike) * 100;
-          const cls = diff >= 0 ? "pos" : "neg";
-          $("strikeDelta").innerHTML = `Δ vs strike: <span class="${cls} mono">${diff >= 0 ? "+" : ""}${diff.toFixed(2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(3)}%)</span>`;
-        } else {
-          $("strikeDelta").textContent = "Δ vs strike: --";
-        }
-        $("marketRemaining").textContent = `${m.remaining_s} s`;
-        $("marketWindowHours").textContent = `${m.window_start_local} → ${m.window_end_local}`;
-        const elapsedPct = Math.min(100, Math.max(0, ((300 - m.remaining_s) / 300) * 100));
+      // Ventana activa
+      if (w) {
+        $("windowHeader").textContent = `${w.window_start_local} → ${w.window_end_local} | faltan ${w.remaining_s} s`;
+        const elapsedPct = Math.min(100, Math.max(0, ((300 - w.remaining_s) / 300) * 100));
         $("windowBar").style.width = `${elapsedPct}%`;
-
-        if (m.p_up !== null) {
-          $("modelProb").textContent = `▲ ${fmtPct(m.p_up, 1)} / ▼ ${fmtPct(m.p_down, 1)}`;
-          $("probUpBar").style.width = `${(m.p_up * 100).toFixed(1)}%`;
-          $("probDownBar").style.width = `${(m.p_down * 100).toFixed(1)}%`;
-        } else {
-          $("modelProb").textContent = "-- / --";
-        }
-        const upAsk = m.up_ask !== null && m.up_ask !== undefined ? Number(m.up_ask).toFixed(2) : "--";
-        const dnAsk = m.down_ask !== null && m.down_ask !== undefined ? Number(m.down_ask).toFixed(2) : "--";
-        $("bookAsks").textContent = `Ask Up: ${upAsk} | Down: ${dnAsk}`;
-
-        $("bestEdge").textContent = m.best_edge !== null ? `Edge: ${m.best_edge >= 0 ? "+" : ""}${m.best_edge.toFixed(4)}` : "Edge: --";
-        $("skipReason").textContent = m.traded ? "Operada en esta ventana" : (m.last_skip_reason || "Evaluando...");
-      } else {
-        $("marketSlug").textContent = "Cargando nueva ventana...";
       }
-
-      $("volInfo").textContent = f.sigma_s !== null
-        ? `σ/s: ${f.sigma_s.toFixed(6)} (${f.vol_samples} muestras)`
-        : `Calentando vol.: ${f.vol_samples}/${f.vol_required} s`;
+      renderMarkets(d.markets);
 
       // Posiciones abiertas
       const openSec = $("openSection");
@@ -888,10 +976,11 @@
           const rem = p.remaining_s > 0 ? `${p.remaining_s} s` : "Resolviendo...";
           return `
             <tr>
+              <td><span class="badge neutral">${esc(p.symbol)}</span></td>
               <td class="mono">${esc(p.slug)}</td>
               <td>${side}</td>
-              <td class="num">${fmtPrice(p.strike)}</td>
-              <td class="num">${fmtPrice(f.btc_price)}</td>
+              <td class="num">${fmtAssetPrice(p.strike)}</td>
+              <td class="num">${fmtAssetPrice(p.current_price)}</td>
               <td>${itm}</td>
               <td class="num">${fmtUsd(p.stake)}</td>
               <td class="num">${Number(p.shares).toFixed(3)}</td>
@@ -903,6 +992,7 @@
         openSec.style.display = "none";
       }
 
+      renderByAsset(d.by_asset);
       renderChart(d.equity_curve);
       renderCalibration(d.calibration);
       renderTrades(d.trades);
@@ -951,6 +1041,13 @@
       $("tradesPanel").style.display = "none";
       $("tradeFilters").style.display = "none";
       $("windowsPanel").style.display = "";
+    });
+    $("assetFilter").addEventListener("change", (e) => {
+      assetFilter = e.target.value;
+      if (lastData) {
+        renderTrades(lastData.trades);
+        renderWindows(lastData.windows);
+      }
     });
     document.querySelectorAll("#tradeFilters button").forEach((b) => {
       b.addEventListener("click", () => {

@@ -1,31 +1,26 @@
 #!/usr/bin/env python3
 """
-BTC Up/Down 5m — bot para Polymarket
-=====================================
+Crypto Up/Down 5m — bot multi-activo para Polymarket
+====================================================
 
-Estrategia: VALOR JUSTO vs PRECIO DEL MERCADO (no "adivinar la dirección").
+Estrategia: VALOR JUSTO (TWAP 60 s) vs PRECIO DEL MERCADO en mercados 5m de Polymarket
+(por defecto: BTC, ETH, SOL, XRP, DOGE, BNB — configurable con ASSETS).
 
-  1. Cada mercado de 5 min tiene un precio de referencia K (precio de BTC al abrir la ventana).
-     Gana "Up" si el precio final > K.
-  2. Con el precio actual S, la volatilidad reciente (sigma por segundo) y el tiempo que falta (tau),
-     la probabilidad de que BTC termine arriba de K es aproximadamente:
-            p_up = Phi( ln(S/K) / (sigma * sqrt(tau)) )
-     Se reduce hacia 0.5 (factor SHRINK) para no confiar de más en el modelo (colas gruesas).
-  3. Se compara con lo que cuesta comprar en el libro: ask + comisión taker por acción.
-     Solo se entra si  p_modelo - costo >= MIN_EDGE  y además pasan TODOS los filtros.
-  4. Se mantiene hasta la resolución (no se vende: vender = otra comisión + spread).
+  1. Cada mercado de 5 min tiene un precio de referencia oficial K (priceToBeat: TWAP 60 s de Chainlink).
+     Gana "Up" si el TWAP final de 60 s >= K.
+  2. Con el precio BTC/ETH/... en USD (promedio Coinbase + Kraken), la volatilidad reciente (sigma/s)
+     y el tiempo restante (tau), se calcula la probabilidad del TWAP final de 60 s.
+  3. Solo evalúa lados FAVORITOS (ask entre MIN_PRICE=0.50 y MAX_PRICE=0.80) y entra únicamente si
+     p_modelo - (ask + comisión) >= MIN_EDGE y pasan TODOS los filtros de liquidez, spread y riesgo.
+  4. Mantiene hasta la resolución oficial de Polymarket (no revende antes).
 
-Riesgo: $1 fijo por operación, sin martingala, sin interés compuesto, con límite de pérdida diaria,
-máximo de operaciones al día, enfriamiento después de rachas perdedoras y archivo STOP de emergencia.
-
-Por defecto corre en DRY_RUN (paper trading): NO envía órdenes reales. Pasa a real solo cuando el
-reporte (python bot.py --report) muestre ventaja positiva sobre cientos de operaciones.
+Por defecto corre en DRY_RUN (paper trading): NO envía órdenes reales.
 
 Uso:
     pip install -r requirements.txt
     cp .env.example .env      # edita los valores
     python bot.py             # corre el bot
-    python bot.py --report    # estadísticas de trades.csv
+    python bot.py --report    # estadísticas de trades.csv (global y por activo)
     touch STOP                # detiene nuevas entradas de inmediato
 """
 
@@ -57,6 +52,16 @@ def _i(key, default):  return int(os.getenv(key, default))
 def _b(key, default):  return os.getenv(key, str(default)).strip().lower() in ("1", "true", "yes", "si")
 
 
+def _assets_env(default: str = "btc,eth,sol,xrp,doge,bnb") -> tuple[str, ...]:
+    raw = os.getenv("ASSETS", default)
+    items = [a.strip().lower() for a in raw.split(",") if a.strip()]
+    seen = []
+    for a in items:
+        if a not in seen:
+            seen.append(a)
+    return tuple(seen) or ("btc",)
+
+
 def _data_path(env_key: str, default_name: str) -> str:
     explicit = os.getenv(env_key, "").strip()
     if explicit:
@@ -75,35 +80,37 @@ def _ensure_parent_dir(path: str) -> None:
 class Config:
     dry_run: bool = _b("DRY_RUN", True)
     stop: bool = _b("STOP", False)
+    assets: tuple[str, ...] = _assets_env("btc,eth,sol,xrp,doge,bnb")
     private_key: str = os.getenv("POLYMARKET_PRIVATE_KEY", "")
     wallet: str = os.getenv("POLYMARKET_WALLET_ADDRESS", "")
 
-    # Tamaño y riesgo
+    # Tamaño y riesgo (globales para todos los activos)
     stake_usd: float = _f("STAKE_USD", 1.0)                 # $ por operación (fijo)
     max_daily_loss: float = _f("MAX_DAILY_LOSS", 10.0)      # se detiene el día al perder esto
-    max_trades_day: int = _i("MAX_TRADES_DAY", 60)
-    max_open: int = _i("MAX_OPEN", 2)                       # posiciones sin resolver a la vez
+    max_trades_day: int = _i("MAX_TRADES_DAY", 120)
+    max_open: int = _i("MAX_OPEN", 6)                       # posiciones sin resolver a la vez
     loss_streak_pause: int = _i("LOSS_STREAK_PAUSE", 5)     # pérdidas seguidas → pausa
     pause_minutes: int = _i("PAUSE_MINUTES", 60)
 
     # Modelo
-    fee_rate: float = _f("FEE_RATE", 0.05)                  # fee = acciones*rate*p*(1-p). Oficial BTC 5m/15m = 0.05
+    fee_rate: float = _f("FEE_RATE", 0.05)                  # fee = acciones*rate*p*(1-p). Oficial 5m = 0.05
     min_edge: float = _f("MIN_EDGE", 0.05)                  # ventaja mínima neta de comisión (en $ por acción)
     shrink: float = _f("SHRINK", 0.90)                      # 1.0 = confiar 100% en el modelo (solo recorta favoritos)
     vol_lookback_s: int = _i("VOL_LOOKBACK_S", 900)
-    vol_floor: float = _f("VOL_FLOOR", 0.00004)             # sigma mínima por segundo (≈0.2%/5min)
-    vol_max: float = _f("VOL_MAX", 0.00040)                 # sigma máxima: por encima = noticias/caos → no operar
-    oracle_basis_sigma: float = _f("ORACLE_BASIS_SIGMA", 0.00025)  # margen de incertidumbre feed USD vs Chainlink TWAP
+    vol_floor: float = _f("VOL_FLOOR", 0.00004)             # sigma mínima por segundo
+    vol_max: float = _f("VOL_MAX", 0.00080)                 # sigma máxima: por encima = noticias/caos → no operar
+    oracle_basis_sigma: float = _f("ORACLE_BASIS_SIGMA", 0.00025)  # margen incertidumbre feed USD vs Chainlink TWAP
 
     # Cuándo entrar
-    entry_min_remaining: int = _i("ENTRY_MIN_REMAINING", 45)    # no entrar en los últimos 45 s (juego de latencia)
-    entry_max_remaining: int = _i("ENTRY_MAX_REMAINING", 210)   # no entrar en los primeros 90 s (poca info)
-    min_price: float = _f("MIN_PRICE", 0.50)                # solo lados favoritos (>= 0.50), evita underdogs tóxicos
+    entry_min_remaining: int = _i("ENTRY_MIN_REMAINING", 45)    # no entrar en los últimos 45 s
+    entry_max_remaining: int = _i("ENTRY_MAX_REMAINING", 210)   # no entrar en los primeros 90 s
+    min_price: float = _f("MIN_PRICE", 0.50)                # solo lados favoritos (>= 0.50)
     max_price: float = _f("MAX_PRICE", 0.80)                # ni > 0.80
     max_spread: float = _f("MAX_SPREAD", 0.03)
     min_depth_usd: float = _f("MIN_DEPTH_USD", 5.0)         # liquidez en el ask (hasta +1 centavo)
-    max_feed_age_s: float = _f("MAX_FEED_AGE_S", 5.0)
-    max_feed_divergence: float = _f("MAX_FEED_DIVERGENCE", 0.0015)  # Coinbase vs Kraken (BTC/USD)
+    max_feed_age_s: float = _f("MAX_FEED_AGE_S", 15.0)      # tolera pares con menor frecuencia de tick (BNB/DOGE)
+    max_feed_divergence: float = _f("MAX_FEED_DIVERGENCE", 0.0025)  # Coinbase vs Kraken (USD)
+    tick_interval_s: float = _f("TICK_INTERVAL_S", 2.0)
 
     trades_csv: str = _data_path("TRADES_CSV", "trades.csv")
     windows_csv: str = _data_path("WINDOWS_CSV", "windows.csv")
@@ -125,7 +132,7 @@ KRAKEN_WS = "wss://ws.kraken.com/v2"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     datefmt="%H:%M:%S")
-log = logging.getLogger("btc5m")
+log = logging.getLogger("poly5m")
 
 
 # ─────────────────────────────── Matemática ───────────────────────────────
@@ -170,97 +177,109 @@ def cost_per_share(ask: float, rate: float) -> float:
     return ask + fee_per_share(ask, rate)
 
 
-# ─────────────────────────────── Feeds de precio ───────────────────────────────
+def asset_from_slug(slug: str) -> str:
+    return slug.split("-", 1)[0].lower() if slug else ""
 
-class PriceFeed:
-    """Feeds BTC/USD reales (Coinbase + Kraken, sin sesgo USDT) alineados con Chainlink BTC/USD."""
 
-    def __init__(self):
-        self.last = {"coinbase": (None, 0.0), "kraken": (None, 0.0)}    # (precio, ts_local)
-        self.samples = deque(maxlen=3600)                                # (ts_entero, precio) cada 1 s
+# ─────────────────────────────── Feeds de precio multi-activo ───────────────────────────────
 
-    def _set(self, src, price):
-        self.last[src] = (float(price), time.time())
+class MultiPriceFeed:
+    """Feeds USD reales (Coinbase + Kraken, sin sesgo USDT) para múltiples activos en 2 WebSockets."""
 
-    def fresh(self, src):
-        p, t = self.last[src]
+    def __init__(self, assets: tuple[str, ...]):
+        self.assets = assets
+        self.last = {a: {"coinbase": (None, 0.0), "kraken": (None, 0.0)} for a in assets}
+        self.samples = {a: deque(maxlen=3600) for a in assets}
+
+    def _set(self, asset: str, src: str, price):
+        if asset in self.last:
+            self.last[asset][src] = (float(price), time.time())
+
+    def fresh(self, asset: str, src: str):
+        p, t = self.last[asset][src]
         return p if p is not None and time.time() - t <= CFG.max_feed_age_s else None
 
-    def price(self):
-        a, b = self.fresh("coinbase"), self.fresh("kraken")
+    def price(self, asset: str):
+        a, b = self.fresh(asset, "coinbase"), self.fresh(asset, "kraken")
         if a and b:
             return 0.5 * (a + b)
         return a or b
 
-    def divergence_ok(self):
-        a, b = self.fresh("coinbase"), self.fresh("kraken")
+    def divergence_ok(self, asset: str):
+        a, b = self.fresh(asset, "coinbase"), self.fresh(asset, "kraken")
         if a and b:
             return abs(a - b) / a <= CFG.max_feed_divergence
         return True
 
-    def price_at(self, ts: int, tol: int = 2):
-        best = None
-        for t, p in reversed(self.samples):
-            if abs(t - ts) <= tol and (best is None or abs(t - ts) < abs(best[0] - ts)):
-                best = (t, p)
-            if t < ts - tol:
-                break
-        return best[1] if best else None
-
-    def twap_since(self, start_ts: float) -> float | None:
-        pts = [p for t, p in self.samples if t >= start_ts]
+    def twap_since(self, asset: str, start_ts: float) -> float | None:
+        pts = [p for t, p in self.samples[asset] if t >= start_ts]
         return (sum(pts) / len(pts)) if pts else None
 
-    def sigma_per_second(self):
-        pts = [p for t, p in self.samples if t >= time.time() - CFG.vol_lookback_s]
+    def vol_sample_count(self, asset: str, now: float | None = None) -> int:
+        cutoff = (now if now is not None else time.time()) - CFG.vol_lookback_s
+        return sum(1 for t, _ in self.samples[asset] if t >= cutoff)
+
+    def sigma_per_second(self, asset: str):
+        cutoff = time.time() - CFG.vol_lookback_s
+        pts = [p for t, p in self.samples[asset] if t >= cutoff]
         if len(pts) < 120:
             return None
         rets = [math.log(pts[i] / pts[i - 1]) for i in range(1, len(pts)) if pts[i - 1] > 0]
+        if len(rets) < 2:
+            return None
         m = sum(rets) / len(rets)
         var = sum((r - m) ** 2 for r in rets) / max(1, len(rets) - 1)
         return max(math.sqrt(var), CFG.vol_floor)
 
     async def sampler(self):
         while True:
-            p = self.price()
-            if p:
-                self.samples.append((int(time.time()), p))
+            now_i = int(time.time())
+            for a in self.assets:
+                p = self.price(a)
+                if p:
+                    self.samples[a].append((now_i, p))
             await asyncio.sleep(1.0 - (time.time() % 1.0))
 
     async def coinbase_ws(self):
-        sub = {"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["ticker"]}
+        products = [f"{a.upper()}-USD" for a in self.assets]
+        sub = {"type": "subscribe", "product_ids": products, "channels": ["ticker"]}
         while True:
             try:
                 async with websockets.connect(COINBASE_WS, ping_interval=20) as ws:
                     await ws.send(json.dumps(sub))
-                    log.info("Coinbase BTC-USD WS conectado")
+                    log.info(f"Coinbase USD WS conectado ({', '.join(products)})")
                     async for raw in ws:
                         try:
                             msg = json.loads(raw)
                         except (ValueError, TypeError):
                             continue
-                        if msg.get("type") == "ticker" and msg.get("price"):
-                            self._set("coinbase", msg["price"])
+                        if msg.get("type") == "ticker" and msg.get("price") and msg.get("product_id"):
+                            asset = str(msg["product_id"]).split("-", 1)[0].lower()
+                            self._set(asset, "coinbase", msg["price"])
             except Exception as e:
                 log.warning(f"Coinbase WS caído: {e}; reintento en 3 s")
                 await asyncio.sleep(3)
 
     async def kraken_ws(self):
-        sub = {"method": "subscribe", "params": {"channel": "ticker", "symbol": ["BTC/USD"]}}
+        symbols = [f"{a.upper()}/USD" for a in self.assets]
+        sub = {"method": "subscribe", "params": {"channel": "ticker", "symbol": symbols}}
         while True:
             try:
                 async with websockets.connect(KRAKEN_WS, ping_interval=20) as ws:
                     await ws.send(json.dumps(sub))
-                    log.info("Kraken BTC/USD WS conectado")
+                    log.info(f"Kraken USD WS conectado ({', '.join(symbols)})")
                     async for raw in ws:
                         try:
                             msg = json.loads(raw)
                         except (ValueError, TypeError):
                             continue
                         if msg.get("channel") == "ticker" and msg.get("data"):
-                            last_px = msg["data"][0].get("last")
-                            if last_px:
-                                self._set("kraken", last_px)
+                            for item in msg["data"]:
+                                sym = str(item.get("symbol", ""))
+                                last_px = item.get("last")
+                                if "/" in sym and last_px:
+                                    asset = sym.split("/", 1)[0].lower()
+                                    self._set(asset, "kraken", last_px)
             except Exception as e:
                 log.warning(f"Kraken WS caído: {e}; reintento en 3 s")
                 await asyncio.sleep(3)
@@ -270,6 +289,7 @@ class PriceFeed:
 
 @dataclass
 class Market:
+    asset: str
     window_start: int
     slug: str
     tokens: dict            # {"Up": token_id, "Down": token_id}
@@ -290,12 +310,11 @@ async def fetch_event_strike(http: httpx.AsyncClient, slug: str) -> float | None
     return None
 
 
-async def fetch_market(http: httpx.AsyncClient, ws_ts: int) -> Market | None:
-    slug = f"btc-updown-5m-{ws_ts}"
+async def fetch_market(http: httpx.AsyncClient, asset: str, ws_ts: int) -> Market | None:
+    slug = f"{asset}-updown-5m-{ws_ts}"
     strike = None
     m = None
 
-    # /events incluye eventMetadata.priceToBeat (el strike oficial) y el objeto del mercado
     r_ev = await http.get(f"{GAMMA}/events", params={"slug": slug})
     if r_ev.status_code == 200 and r_ev.json():
         ev = r_ev.json()[0]
@@ -321,7 +340,7 @@ async def fetch_market(http: httpx.AsyncClient, ws_ts: int) -> Market | None:
     if "Up" not in tokens or "Down" not in tokens:
         log.warning(f"Outcomes inesperados en {slug}: {outcomes}")
         return None
-    return Market(ws_ts, slug, tokens, strike)
+    return Market(asset, ws_ts, slug, tokens, strike)
 
 
 async def fetch_book(http: httpx.AsyncClient, token_id: str):
@@ -352,7 +371,6 @@ async def fetch_resolution(http: httpx.AsyncClient, slug: str):
                 if float(p) >= 0.99:
                     return str(o).strip().capitalize()
 
-    # Respaldo oficial: eventMetadata.finalPrice vs priceToBeat (regla oficial: Up si final >= priceToBeat)
     r_ev = await http.get(f"{GAMMA}/events", params={"slug": slug})
     if r_ev.status_code == 200 and r_ev.json():
         meta = (r_ev.json()[0] or {}).get("eventMetadata") or {}
@@ -444,10 +462,10 @@ class Risk:
         self.save()
 
 
-TRADE_FIELDS = ["opened_at", "slug", "side", "strike", "spot", "remaining_s", "sigma_s",
+TRADE_FIELDS = ["opened_at", "asset", "slug", "side", "strike", "spot", "remaining_s", "sigma_s",
                 "p_model", "ask", "cost", "edge", "stake", "shares", "mode", "detail",
                 "result", "pnl", "closed_at"]
-WINDOW_FIELDS = ["window_start", "slug", "strike", "traded", "best_edge", "last_skip_reason"]
+WINDOW_FIELDS = ["window_start", "asset", "slug", "strike", "traded", "best_edge", "last_skip_reason"]
 
 
 def append_csv(path, fields, row):
@@ -465,7 +483,11 @@ def read_csv_rows(path: str) -> list[dict]:
         return []
     try:
         with open(path, encoding="utf-8") as f:
-            return list(csv.DictReader(f))
+            rows = list(csv.DictReader(f))
+            for r in rows:
+                if not r.get("asset") and r.get("slug"):
+                    r["asset"] = asset_from_slug(r["slug"])
+            return rows
     except Exception:
         return []
 
@@ -485,37 +507,42 @@ def _fmt_local_iso(iso_str: str | None, tz: ZoneInfo) -> str:
 def rewrite_trade(path, slug, updates):
     if not os.path.exists(path):
         return
-    with open(path, encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
+    rows = read_csv_rows(path)
     for r in rows:
         if r["slug"] == slug and not r.get("result"):
             r.update({k: str(v) for k, v in updates.items()})
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=TRADE_FIELDS)
         w.writeheader()
-        w.writerows(rows)
+        w.writerows([{k: r.get(k, "") for k in TRADE_FIELDS} for r in rows])
 
 
 # ─────────────────────────────── Bot ───────────────────────────────
 
 class Bot:
     def __init__(self):
-        self.feed = PriceFeed()
+        self.assets = CFG.assets
+        self.feed = MultiPriceFeed(self.assets)
         self.risk = Risk()
         self.exe = Executor()
-        self.market: Market | None = None
-        self.traded_window = None
-        self.win_stats = {}
-        self.live_quote = {}
+        self.markets: dict[str, Market | None] = {a: None for a in self.assets}
+        self.traded_window: dict[str, int | None] = {a: None for a in self.assets}
+        self.win_stats: dict[str, dict] = {a: {} for a in self.assets}
+        self.live_quote: dict[str, dict] = {a: {} for a in self.assets}
+        self._last_strike_poll: dict[str, float] = {a: 0.0 for a in self.assets}
         self.started_at = time.time()
-        self._last_strike_poll = 0.0
 
     async def run(self):
         mode = "PAPER (sin dinero real)" if CFG.dry_run else "REAL"
-        log.info(f"Modo {mode} | stake ${CFG.stake_usd} | min_edge {CFG.min_edge} | fee_rate {CFG.fee_rate}")
+        assets_lbl = ", ".join(a.upper() for a in self.assets)
+        log.info(
+            f"Modo {mode} | activos [{assets_lbl}] | stake ${CFG.stake_usd} | "
+            f"rango [{CFG.min_price:.2f}-{CFG.max_price:.2f}] | min_edge {CFG.min_edge} | fee_rate {CFG.fee_rate}"
+        )
         if not CFG.dry_run and (not CFG.private_key or not CFG.wallet):
             sys.exit("Faltan POLYMARKET_PRIVATE_KEY / POLYMARKET_WALLET_ADDRESS en .env")
-        async with httpx.AsyncClient(timeout=5.0) as http:
+        limits = httpx.Limits(max_connections=40, max_keepalive_connections=20)
+        async with httpx.AsyncClient(timeout=8.0, limits=limits) as http:
             tasks = [
                 self.feed.coinbase_ws(),
                 self.feed.kraken_ws(),
@@ -531,39 +558,54 @@ class Bot:
         now = time.time()
         tz = ZoneInfo(CFG.tz)
         local_dt = datetime.fromtimestamp(now, tz=tz)
-        btc = self.feed.price()
-        sigma = self.feed.sigma_per_second()
         can_trade, block_reason = self.risk.can_trade()
 
         ws_ts = int(now // WINDOW * WINDOW)
         remaining = max(0.0, ws_ts + WINDOW - now)
-        st = self.win_stats.get(ws_ts, {})
-        strike = self.market.strike if (self.market and self.market.window_start == ws_ts) else None
-        p_up_live = None
-        if btc and strike and sigma and remaining > 0:
-            twap_cur = self.feed.twap_since(ws_ts + WINDOW - TWAP_WINDOW) if remaining < TWAP_WINDOW else None
-            p_up_live = round(
-                prob_up(btc, strike, sigma, remaining, CFG.shrink, twap_cur, CFG.oracle_basis_sigma), 4
-            )
 
-        market_info = None
-        if self.market and self.market.window_start == ws_ts:
-            market_info = {
-                "slug": self.market.slug,
+        markets_list = []
+        for a in self.assets:
+            px = self.feed.price(a)
+            cb = self.feed.fresh(a, "coinbase")
+            kr = self.feed.fresh(a, "kraken")
+            sigma = self.feed.sigma_per_second(a)
+            vol_pts = self.feed.vol_sample_count(a, now)
+            mkt = self.markets.get(a)
+            st = self.win_stats[a].get(ws_ts, {})
+            lq = self.live_quote.get(a, {})
+            strike = mkt.strike if (mkt and mkt.window_start == ws_ts) else None
+            p_up_live = None
+            if px and strike and sigma and remaining > 0:
+                twap_cur = self.feed.twap_since(a, ws_ts + WINDOW - TWAP_WINDOW) if remaining < TWAP_WINDOW else None
+                p_up_live = round(
+                    prob_up(px, strike, sigma, remaining, CFG.shrink, twap_cur, CFG.oracle_basis_sigma), 4
+                )
+            markets_list.append({
+                "asset": a,
+                "symbol": a.upper(),
+                "slug": mkt.slug if (mkt and mkt.window_start == ws_ts) else f"{a}-updown-5m-{ws_ts}",
+                "loaded": bool(mkt and mkt.window_start == ws_ts),
                 "window_start": ws_ts,
                 "window_end": ws_ts + WINDOW,
                 "window_start_local": datetime.fromtimestamp(ws_ts, tz=tz).strftime("%H:%M:%S"),
                 "window_end_local": datetime.fromtimestamp(ws_ts + WINDOW, tz=tz).strftime("%H:%M:%S"),
                 "remaining_s": int(remaining),
+                "price": px,
+                "coinbase": cb,
+                "kraken": kr,
+                "divergence_ok": self.feed.divergence_ok(a),
+                "sigma_s": round(sigma, 6) if sigma is not None else None,
+                "vol_samples": vol_pts,
+                "vol_required": 120,
                 "strike": strike,
                 "traded": bool(st.get("traded", False)),
                 "best_edge": round(st["best_edge"], 4) if st.get("best_edge", -1.0) > -0.99 else None,
                 "last_skip_reason": st.get("reason", ""),
                 "p_up": p_up_live,
                 "p_down": round(1.0 - p_up_live, 4) if p_up_live is not None else None,
-                "up_ask": self.live_quote.get("up_ask"),
-                "down_ask": self.live_quote.get("down_ask"),
-            }
+                "up_ask": lq.get("up_ask"),
+                "down_ask": lq.get("down_ask"),
+            })
 
         all_trades = read_csv_rows(CFG.trades_csv)
         closed = [r for r in all_trades if r.get("result")]
@@ -577,6 +619,36 @@ class Bot:
         win_rate = (wins / n) if n else None
         roi = (pnl_csv / staked_total) if staked_total > 0 else None
 
+        # Desglose por activo
+        open_by_asset = {}
+        for pos in self.risk.s["open"]:
+            pa = pos.get("asset") or asset_from_slug(pos.get("slug", ""))
+            open_by_asset[pa] = open_by_asset.get(pa, 0) + 1
+
+        by_asset = []
+        asset_order = list(self.assets) + sorted({r["asset"] for r in all_trades if r.get("asset") and r["asset"] not in self.assets})
+        for a in asset_order:
+            a_closed = [r for r in closed if r.get("asset") == a]
+            an = len(a_closed)
+            aw = sum(r["result"] == "WIN" for r in a_closed)
+            al = an - aw
+            apnl = sum(float(r["pnl"]) for r in a_closed) if an else 0.0
+            astk = sum(float(r["stake"]) for r in a_closed) if an else 0.0
+            by_asset.append({
+                "asset": a,
+                "symbol": a.upper(),
+                "closed": an,
+                "wins": aw,
+                "losses": al,
+                "open": open_by_asset.get(a, 0),
+                "win_rate": round(aw / an, 4) if an else None,
+                "staked": round(astk, 2),
+                "pnl": round(apnl, 4),
+                "roi": round(apnl / astk, 4) if astk > 0 else None,
+                "avg_p_model": round(sum(float(r["p_model"]) for r in a_closed) / an, 4) if an else None,
+                "avg_cost": round(sum(float(r["cost"]) for r in a_closed) / an, 4) if an else None,
+            })
+
         equity_curve = []
         cum = 0.0
         for r in closed:
@@ -584,6 +656,7 @@ class Bot:
             cum += pnl_val
             equity_curve.append({
                 "t": _fmt_local_iso(r.get("closed_at") or r.get("opened_at"), tz),
+                "asset": r.get("asset", ""),
                 "slug": r.get("slug", ""),
                 "pnl": round(pnl_val, 4),
                 "cum_pnl": round(cum, 4),
@@ -607,41 +680,48 @@ class Bot:
 
         open_positions = []
         for pos in self.risk.s["open"]:
+            pa = pos.get("asset") or asset_from_slug(pos.get("slug", ""))
+            cur_px = self.feed.price(pa) if pa in self.feed.last else None
             rem_pos = int(pos["end"] - now)
             in_the_money = None
-            if btc is not None and pos.get("strike") is not None:
-                in_the_money = (btc >= pos["strike"]) if pos["side"] == "Up" else (btc < pos["strike"])
+            if cur_px is not None and pos.get("strike") is not None:
+                in_the_money = (cur_px >= pos["strike"]) if pos["side"] == "Up" else (cur_px < pos["strike"])
             open_positions.append({
                 **pos,
+                "asset": pa,
+                "symbol": pa.upper(),
+                "current_price": cur_px,
                 "end_local": datetime.fromtimestamp(pos["end"], tz=tz).strftime("%H:%M:%S"),
                 "remaining_s": rem_pos,
                 "in_the_money": in_the_money,
             })
 
         recent_trades = []
-        for r in reversed(all_trades[-100:]):
+        for r in reversed(all_trades[-150:]):
             recent_trades.append({
                 **r,
+                "symbol": (r.get("asset") or asset_from_slug(r.get("slug", ""))).upper(),
                 "opened_local": _fmt_local_iso(r.get("opened_at"), tz),
                 "closed_local": _fmt_local_iso(r.get("closed_at"), tz),
             })
 
         all_windows = read_csv_rows(CFG.windows_csv)
         recent_windows = []
-        for w in reversed(all_windows[-30:]):
+        for w in reversed(all_windows[-60:]):
             ws_val = int(float(w["window_start"])) if w.get("window_start") else 0
             recent_windows.append({
                 **w,
+                "symbol": (w.get("asset") or asset_from_slug(w.get("slug", ""))).upper(),
                 "time_local": datetime.fromtimestamp(ws_val, tz=tz).strftime("%Y-%m-%d %H:%M:%S") if ws_val else "",
             })
 
         pnl_total = self.risk.s["pnl_total"]
         pnl_day = self.risk.s["pnl_day"]
-        vol_pts = sum(1 for t, _ in self.feed.samples if t >= now - CFG.vol_lookback_s)
 
         return {
             "status": "ok",
             "mode": "paper" if CFG.dry_run else "real",
+            "assets": list(self.assets),
             "stopped": CFG.stop or os.path.exists("STOP"),
             "can_trade": can_trade,
             "block_reason": block_reason,
@@ -650,16 +730,15 @@ class Bot:
             "local_time": local_dt.strftime("%Y-%m-%d %H:%M:%S"),
             "uptime_s": int(now - self.started_at),
             "pause_remaining_s": max(0, int(self.risk.s["pause_until"] - now)),
-            "feed": {
-                "btc_price": btc,
-                "coinbase": self.feed.fresh("coinbase"),
-                "kraken": self.feed.fresh("kraken"),
-                "divergence_ok": self.feed.divergence_ok(),
-                "sigma_s": round(sigma, 6) if sigma is not None else None,
-                "vol_samples": vol_pts,
-                "vol_required": 120,
+            "window": {
+                "window_start": ws_ts,
+                "window_end": ws_ts + WINDOW,
+                "window_start_local": datetime.fromtimestamp(ws_ts, tz=tz).strftime("%H:%M:%S"),
+                "window_end_local": datetime.fromtimestamp(ws_ts + WINDOW, tz=tz).strftime("%H:%M:%S"),
+                "remaining_s": int(remaining),
             },
-            "market": market_info,
+            "markets": markets_list,
+            "by_asset": by_asset,
             "summary": {
                 "day": self.risk.s["day"],
                 "pnl_day": round(pnl_day, 4),
@@ -675,6 +754,10 @@ class Bot:
                 "max_open": CFG.max_open,
                 "stake_usd": CFG.stake_usd,
                 "min_edge": CFG.min_edge,
+                "min_price": CFG.min_price,
+                "max_price": CFG.max_price,
+                "shrink": CFG.shrink,
+                "fee_rate": CFG.fee_rate,
                 "closed_count": n,
                 "wins": wins,
                 "losses": losses,
@@ -736,14 +819,14 @@ class Bot:
                     payload = {
                         "status": "ok",
                         "mode": "paper" if CFG.dry_run else "real",
+                        "assets": list(self.assets),
                         "stopped": CFG.stop or os.path.exists("STOP"),
                         "day": self.risk.s["day"],
                         "trades_day": self.risk.s["trades_day"],
                         "open_positions": len(self.risk.s["open"]),
                         "pnl_day": round(self.risk.s["pnl_day"], 4),
                         "pnl_total": round(self.risk.s["pnl_total"], 4),
-                        "btc_price": self.feed.price(),
-                        "current_market": self.market.slug if self.market else None,
+                        "prices": {a: self.feed.price(a) for a in self.assets},
                     }
                     body = json.dumps(payload, indent=2)
                 elif path == "/api/status":
@@ -789,12 +872,13 @@ class Bot:
         async with server:
             await server.serve_forever()
 
-    def _close_window_log(self):
-        if self.market and self.market.window_start in self.win_stats:
-            st = self.win_stats.pop(self.market.window_start)
+    def _close_window_log(self, asset: str):
+        mkt = self.markets.get(asset)
+        if mkt and mkt.window_start in self.win_stats[asset]:
+            st = self.win_stats[asset].pop(mkt.window_start)
             append_csv(CFG.windows_csv, WINDOW_FIELDS, {
-                "window_start": self.market.window_start, "slug": self.market.slug,
-                "strike": self.market.strike, "traded": st["traded"],
+                "window_start": mkt.window_start, "asset": asset, "slug": mkt.slug,
+                "strike": mkt.strike, "traded": st["traded"],
                 "best_edge": round(st["best_edge"], 4), "last_skip_reason": st["reason"]})
 
     async def loop(self, http):
@@ -803,38 +887,44 @@ class Bot:
                 await self.tick(http)
             except Exception as e:
                 log.error(f"tick: {e}")
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(CFG.tick_interval_s)
 
-    async def tick(self, http):
-        now = time.time()
-        ws_ts = int(now // WINDOW * WINDOW)
-        remaining = ws_ts + WINDOW - now
+    async def _prepare_asset(self, http: httpx.AsyncClient, asset: str, ws_ts: int, now: float, remaining: float):
+        """Carga mercado/strike y libros de órdenes del activo; devuelve candidato evaluado o None."""
+        mkt = self.markets.get(asset)
+        if mkt is None or mkt.window_start != ws_ts:
+            self._close_window_log(asset)
+            try:
+                mkt = await fetch_market(http, asset, ws_ts)
+            except Exception as e:
+                log.warning(f"fetch_market {asset}: {e}")
+                mkt = None
+            self.markets[asset] = mkt
+            self.live_quote[asset] = {}
+            self.win_stats[asset][ws_ts] = {"traded": False, "best_edge": -1.0, "reason": "sin evaluar"}
+            if mkt:
+                log.info(f"Ventana {mkt.slug} cargada" + (f" (strike {mkt.strike})" if mkt.strike else ""))
+            return None
 
-        # Nueva ventana → cargar mercado
-        if self.market is None or self.market.window_start != ws_ts:
-            self._close_window_log()
-            self.market = await fetch_market(http, ws_ts)
-            self.live_quote = {}
-            self.win_stats[ws_ts] = {"traded": False, "best_edge": -1.0, "reason": "sin evaluar"}
-            if self.market:
-                log.info(f"Ventana {self.market.slug} cargada")
-            return
-        st = self.win_stats.setdefault(ws_ts, {"traded": False, "best_edge": -1.0, "reason": ""})
+        st = self.win_stats[asset].setdefault(ws_ts, {"traded": False, "best_edge": -1.0, "reason": ""})
 
         def skip(reason):
             st["reason"] = reason
+            return None
 
-        # Precio de referencia oficial (priceToBeat de Polymarket / Chainlink 60s TWAP)
-        if self.market.strike is None:
-            if now - self._last_strike_poll >= 3.0:
-                self._last_strike_poll = now
-                self.market.strike = await fetch_event_strike(http, self.market.slug)
-                if self.market.strike is not None:
-                    log.info(f"Strike oficial {self.market.slug}: {self.market.strike:.2f}")
-            if self.market.strike is None:
-                return skip("esperando priceToBeat oficial de Polymarket")
+        if mkt.strike is None:
+            if now - self._last_strike_poll[asset] >= 3.0:
+                self._last_strike_poll[asset] = now
+                try:
+                    mkt.strike = await fetch_event_strike(http, mkt.slug)
+                    if mkt.strike is not None:
+                        log.info(f"Strike oficial {mkt.slug}: {mkt.strike}")
+                except Exception as e:
+                    log.warning(f"fetch_event_strike {mkt.slug}: {e}")
+            if mkt.strike is None:
+                return skip("esperando priceToBeat oficial")
 
-        if self.traded_window == ws_ts:
+        if self.traded_window.get(asset) == ws_ts:
             return skip("ya se operó esta ventana")
         if not (CFG.entry_min_remaining <= remaining <= CFG.entry_max_remaining):
             return skip("fuera de la franja de entrada")
@@ -843,26 +933,33 @@ class Bot:
         if not ok:
             return skip(why)
 
-        S = self.feed.price()
+        S = self.feed.price(asset)
         if S is None:
             return skip("feed de precio viejo")
-        if not self.feed.divergence_ok():
+        if not self.feed.divergence_ok(asset):
             return skip("Coinbase y Kraken divergen")
-        sigma = self.feed.sigma_per_second()
+        sigma = self.feed.sigma_per_second(asset)
         if sigma is None:
             return skip("calentando volatilidad")
         if sigma > CFG.vol_max:
             return skip("volatilidad extrema")
 
-        twap_cur = self.feed.twap_since(ws_ts + WINDOW - TWAP_WINDOW) if remaining < TWAP_WINDOW else None
-        p_up = prob_up(S, self.market.strike, sigma, remaining, CFG.shrink, twap_cur, CFG.oracle_basis_sigma)
+        twap_cur = self.feed.twap_since(asset, ws_ts + WINDOW - TWAP_WINDOW) if remaining < TWAP_WINDOW else None
+        p_up = prob_up(S, mkt.strike, sigma, remaining, CFG.shrink, twap_cur, CFG.oracle_basis_sigma)
 
-        books = await asyncio.gather(fetch_book(http, self.market.tokens["Up"]),
-                                     fetch_book(http, self.market.tokens["Down"]))
-        self.live_quote = {
+        try:
+            books = await asyncio.gather(
+                fetch_book(http, mkt.tokens["Up"]),
+                fetch_book(http, mkt.tokens["Down"]),
+            )
+        except Exception as e:
+            return skip(f"error libro: {e}")
+
+        self.live_quote[asset] = {
             "up_ask": books[0]["ask"] if books[0] else None,
             "down_ask": books[1]["ask"] if books[1] else None,
         }
+
         best = None
         any_book = False
         for side, book, p in (("Up", books[0], p_up), ("Down", books[1], 1 - p_up)):
@@ -875,7 +972,8 @@ class Bot:
             edge = p - cost
             st["best_edge"] = max(st["best_edge"], edge)
             if best is None or edge > best["edge"]:
-                best = {"side": side, "book": book, "p": p, "cost": cost, "edge": edge}
+                best = {"asset": asset, "market": mkt, "st": st, "side": side, "book": book,
+                        "p": p, "cost": cost, "edge": edge, "spot": S, "sigma": sigma, "remaining": remaining}
         if not any_book:
             return skip("libro vacío")
         if best is None:
@@ -888,36 +986,69 @@ class Bot:
             return skip("spread ancho")
         if b["depth_usd"] < CFG.min_depth_usd:
             return skip("poca liquidez")
+        return best
 
-        # Confirmar libro justo antes de enviar
-        fresh = await fetch_book(http, self.market.tokens[best["side"]])
-        if not fresh or fresh["ask"] > b["ask"] + 0.01:
-            return skip("el ask se movió")
-        fresh_cost = cost_per_share(fresh["ask"], CFG.fee_rate)
-        fresh_edge = best["p"] - fresh_cost
-        if fresh_edge < CFG.min_edge or not (CFG.min_price <= fresh["ask"] <= CFG.max_price):
-            return skip("ventaja desapareció al confirmar")
+    async def tick(self, http):
+        now = time.time()
+        ws_ts = int(now // WINDOW * WINDOW)
+        remaining = ws_ts + WINDOW - now
 
-        ok, fill_px, shares, detail = await self.exe.buy(self.market.tokens[best["side"]],
-                                                         CFG.stake_usd, fresh["ask"])
-        if not ok:
-            log.warning(f"Orden falló: {detail}")
-            return skip("orden rechazada")
+        # Fase 1: preparar mercados y libros en paralelo para todos los activos
+        results = await asyncio.gather(
+            *(self._prepare_asset(http, a, ws_ts, now, remaining) for a in self.assets),
+            return_exceptions=True,
+        )
 
-        self.traded_window = ws_ts
-        st["traded"] = True
-        pos = {"slug": self.market.slug, "side": best["side"], "stake": CFG.stake_usd,
-               "shares": shares, "strike": self.market.strike, "end": ws_ts + WINDOW}
-        self.risk.on_open(pos)
-        append_csv(CFG.trades_csv, TRADE_FIELDS, {
-            "opened_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "slug": self.market.slug, "side": best["side"], "strike": self.market.strike,
-            "spot": S, "remaining_s": int(remaining), "sigma_s": f"{sigma:.6f}",
-            "p_model": round(best["p"], 4), "ask": fresh["ask"], "cost": round(fresh_cost, 4),
-            "edge": round(fresh_edge, 4), "stake": CFG.stake_usd, "shares": round(shares, 4),
-            "mode": "paper" if CFG.dry_run else "real", "detail": detail})
-        log.info(f"ENTRADA {best['side']} @ {fresh['ask']:.2f} | p={best['p']:.3f} "
-                 f"edge={fresh_edge:.3f} | faltan {int(remaining)} s | {detail}")
+        # Fase 2: ejecutar candidatos ordenados de mayor a menor ventaja (control de riesgo atómico)
+        candidates = [r for r in results if isinstance(r, dict)]
+        candidates.sort(key=lambda x: x["edge"], reverse=True)
+
+        for cand in candidates:
+            asset = cand["asset"]
+            mkt = cand["market"]
+            st = cand["st"]
+            b = cand["book"]
+
+            ok, why = self.risk.can_trade()
+            if not ok:
+                st["reason"] = why
+                continue
+
+            try:
+                fresh = await fetch_book(http, mkt.tokens[cand["side"]])
+            except Exception:
+                st["reason"] = "error al confirmar libro"
+                continue
+            if not fresh or fresh["ask"] > b["ask"] + 0.01:
+                st["reason"] = "el ask se movió"
+                continue
+            fresh_cost = cost_per_share(fresh["ask"], CFG.fee_rate)
+            fresh_edge = cand["p"] - fresh_cost
+            if fresh_edge < CFG.min_edge or not (CFG.min_price <= fresh["ask"] <= CFG.max_price):
+                st["reason"] = "ventaja desapareció al confirmar"
+                continue
+
+            ok, fill_px, shares, detail = await self.exe.buy(mkt.tokens[cand["side"]], CFG.stake_usd, fresh["ask"])
+            if not ok:
+                log.warning(f"Orden falló ({mkt.slug}): {detail}")
+                st["reason"] = "orden rechazada"
+                continue
+
+            self.traded_window[asset] = ws_ts
+            st["traded"] = True
+            st["reason"] = "ya se operó esta ventana"
+            pos = {"asset": asset, "slug": mkt.slug, "side": cand["side"], "stake": CFG.stake_usd,
+                   "shares": shares, "strike": mkt.strike, "end": ws_ts + WINDOW}
+            self.risk.on_open(pos)
+            append_csv(CFG.trades_csv, TRADE_FIELDS, {
+                "opened_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "asset": asset, "slug": mkt.slug, "side": cand["side"], "strike": mkt.strike,
+                "spot": cand["spot"], "remaining_s": int(cand["remaining"]), "sigma_s": f"{cand['sigma']:.6f}",
+                "p_model": round(cand["p"], 4), "ask": fresh["ask"], "cost": round(fresh_cost, 4),
+                "edge": round(fresh_edge, 4), "stake": CFG.stake_usd, "shares": round(shares, 4),
+                "mode": "paper" if CFG.dry_run else "real", "detail": detail})
+            log.info(f"ENTRADA [{asset.upper()}] {cand['side']} @ {fresh['ask']:.2f} | p={cand['p']:.3f} "
+                     f"edge={fresh_edge:.3f} | faltan {int(cand['remaining'])} s | {detail}")
 
     async def settler(self, http):
         """Resuelve posiciones abiertas únicamente con el resultado oficial de Polymarket."""
@@ -939,7 +1070,8 @@ class Bot:
                 rewrite_trade(CFG.trades_csv, pos["slug"], {
                     "result": "WIN" if won else "LOSS", "pnl": round(pnl, 4),
                     "closed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
-                log.info(f"CIERRE {pos['slug']} {pos['side']} → {winner} | pnl {pnl:+.3f} | "
+                asset = (pos.get("asset") or asset_from_slug(pos["slug"])).upper()
+                log.info(f"CIERRE [{asset}] {pos['slug']} {pos['side']} → {winner} | pnl {pnl:+.3f} | "
                          f"día {self.risk.s['pnl_day']:+.2f} | total {self.risk.s['pnl_total']:+.2f}")
 
 
@@ -948,8 +1080,7 @@ class Bot:
 def build_report() -> str:
     if not os.path.exists(CFG.trades_csv):
         return "Todavía no hay trades.csv"
-    with open(CFG.trades_csv, encoding="utf-8") as f:
-        rows = [r for r in csv.DictReader(f) if r.get("result")]
+    rows = [r for r in read_csv_rows(CFG.trades_csv) if r.get("result")]
     if not rows:
         return "No hay operaciones cerradas todavía"
     n = len(rows)
@@ -971,6 +1102,19 @@ def build_report() -> str:
         lines.append("→ Hay ventaja real solo si el margen es positivo y mayor que el ±.")
     else:
         lines.append("Con menos de 30 operaciones no se puede concluir nada.")
+
+    lines.append("\nDesglose por activo:")
+    by_a = {}
+    for r in rows:
+        by_a.setdefault(r.get("asset", "?").upper(), []).append(r)
+    for sym in sorted(by_a):
+        ar = by_a[sym]
+        an = len(ar)
+        aw = sum(x["result"] == "WIN" for x in ar)
+        apnl = sum(float(x["pnl"]) for x in ar)
+        astk = sum(float(x["stake"]) for x in ar)
+        lines.append(f"  {sym:<5s}: {aw:>3}/{an:<3} ({aw / an:5.1%}) | PnL {apnl:+7.2f} USD | ROI {apnl / astk:+6.1%}")
+
     lines.append("\nCalibración (prob. del modelo vs. aciertos reales):")
     buckets = {}
     for r in rows:

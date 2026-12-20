@@ -1,8 +1,8 @@
-# Polymarket BTC Up/Down 5m Bot
+# Polymarket 5m Multi-Activo Bot
 
-Bot automatizado en Python para los mercados **BTC Up/Down de 5 minutos** en Polymarket, basado en valoración por probabilidad log-normal para TWAP de 60 s (feeds BTC/USD de Coinbase + Kraken, `priceToBeat` y resolución oficial de Polymarket) frente al libro de órdenes CLOB.
+Bot automatizado en Python para los mercados **Up/Down de 5 minutos** en Polymarket (**BTC, ETH, SOL, XRP, DOGE y BNB**, configurable vía `ASSETS`), basado en valoración por probabilidad log-normal para TWAP de 60 s (feeds USD de Coinbase + Kraken, `priceToBeat` y resolución oficial de Polymarket) frente al libro de órdenes CLOB.
 
-Corre por defecto en modo **paper trading** (`DRY_RUN=true`) sin dinero real.
+Corre por defecto en modo **paper trading** (`DRY_RUN=true`) sin dinero real y solo evalúa lados favoritos (`MIN_PRICE=0.50` a `MAX_PRICE=0.80`).
 
 ## Despliegue en Render
 
@@ -22,7 +22,8 @@ Corre por defecto en modo **paper trading** (`DRY_RUN=true`) sin dinero real.
 - `GET /`: **interfaz gráfica en vivo** (`dashboard.html`) con actualización automática cada 3 segundos:
   - Indicador global **GANANDO / PERDIENDO / NEUTRO**, reloj con zona horaria (`TZ_NAME`) y uptime.
   - KPIs de PnL total, PnL del día, ROI, aciertos, operaciones del día y racha.
-  - Panel de la ventana activa de 5 min (precio BTC/USD Coinbase/Kraken, strike oficial `priceToBeat`, cuenta regresiva, probabilidad del modelo, asks y mejor edge).
+  - Panel de los 6 mercados activos de 5 min (precio USD Coinbase/Kraken, strike oficial `priceToBeat`, cuenta regresiva, probabilidad del modelo, asks y mejor edge por moneda).
+  - Tabla de **Rendimiento por Activo** y filtro por moneda en el historial.
   - Posiciones abiertas con estado en vivo (**EN GANANCIA / EN PÉRDIDA**).
   - Gráfica de evolución del PnL acumulado, calibración del modelo y tablas de operaciones (`trades.csv`) y ventanas evaluadas (`windows.csv`).
 - `GET /api/status`: datos completos en JSON consumidos por el panel (protegido por `REPORT_TOKEN` si está configurado).

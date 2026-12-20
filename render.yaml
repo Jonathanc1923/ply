@@ -1,5 +1,5 @@
 services:
-  # Despliegue listo para Render Blueprint.
+  # Despliegue listo para Render Blueprint (multi-activo 5m).
   # Región "frankfurt" para evitar el geobloqueo de Polymarket en EE. UU.
   #
   # Nota:
@@ -25,14 +25,16 @@ services:
         value: "true"
       - key: STOP
         value: "false"
+      - key: ASSETS
+        value: btc,eth,sol,xrp,doge,bnb
       - key: STAKE_USD
         value: "1.0"
       - key: MAX_DAILY_LOSS
         value: "10"
       - key: MAX_TRADES_DAY
-        value: "60"
+        value: "120"
       - key: MAX_OPEN
-        value: "2"
+        value: "6"
       - key: LOSS_STREAK_PAUSE
         value: "5"
       - key: PAUSE_MINUTES
@@ -48,7 +50,7 @@ services:
       - key: VOL_FLOOR
         value: "0.00004"
       - key: VOL_MAX
-        value: "0.00040"
+        value: "0.00080"
       - key: ORACLE_BASIS_SIGMA
         value: "0.00025"
       - key: ENTRY_MIN_REMAINING
@@ -64,8 +66,10 @@ services:
       - key: MIN_DEPTH_USD
         value: "5"
       - key: MAX_FEED_AGE_S
-        value: "5"
+        value: "15"
       - key: MAX_FEED_DIVERGENCE
-        value: "0.0015"
+        value: "0.0025"
+      - key: TICK_INTERVAL_S
+        value: "2.0"
       - key: TZ_NAME
         value: America/Lima
